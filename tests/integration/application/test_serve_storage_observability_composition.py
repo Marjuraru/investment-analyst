@@ -23,6 +23,13 @@ from zoneinfo import ZoneInfo
 import duckdb
 import pytest
 
+from investment_analyst.application.asset_preferences import (
+    AssetPreferenceEntry,
+    AssetPreferencesStore,
+    AssetPreferencesUpdate,
+    cli_seed_asset_preferences,
+)
+from investment_analyst.application.facade import InvestmentAnalystApplication
 from investment_analyst.application.multi_asset_scheduler import (
     MultiAssetScheduler,
     MultiAssetScheduleStateStore,
@@ -41,6 +48,11 @@ from investment_analyst.application.storage_observability import (
     StorageObservationHandle,
     parse_storage_observability_state,
     storage_observability_artifact_path,
+)
+from investment_analyst.core.models import DataFrequency
+from investment_analyst.frontend.local_schedule_jobs import (
+    LocalWatchlistScheduleConfig,
+    build_local_watchlist_jobs,
 )
 from investment_analyst.providers.fundamentals.sec_edgar import SecEdgarIdentity
 from investment_analyst.providers.market.alpaca_stock import AlpacaCredentials
@@ -691,3 +703,188 @@ def test_artifact_path_is_independent_of_the_working_directory(
         assert len(composed.records()) == 1
         assert not (cwd / "state").exists()
         assert tuple(cwd.rglob(_ARTIFACT_NAME)) == ()
+
+
+def test_production_composition_schedules_all_compatible_catalog_assets_independent_of_preferences(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _script_module()
+    initialized = WorkspaceService(environ={}, home=tmp_path / "home").initialize(
+        tmp_path / "workspace",
+        format_version=2,
+    )
+    paths = initialized.paths
+    runtime = ApplicationRuntime.create_default()
+    application = InvestmentAnalystApplication(runtime)
+    universe = application.list_market_assets()
+
+    captured_schedulers: list[MultiAssetScheduler] = []
+    captured_apps: list[object] = []
+
+    class _CapturingScheduler(MultiAssetScheduler):
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            super().__init__(*args, clock=lambda: _FIXED_CLOCK, **kwargs)  # type: ignore[arg-type]
+            captured_schedulers.append(self)
+
+        def run_forever(
+            self,
+            stop_event: object,
+            *,
+            poll_seconds: float = 30.0,
+            error_handler: object = None,
+        ) -> None:
+            del stop_event, poll_seconds, error_handler
+
+    class _CapturingServer(_StubServer):
+        def __init__(self, address: tuple[str, int], web_app: object) -> None:
+            super().__init__(address, web_app)
+            captured_apps.append(web_app)
+
+    preference_store = AssetPreferencesStore(
+        paths.state_root / "asset_preferences_state_v1.json",
+        clock=lambda: _FIXED_CLOCK,
+        revision_id_factory=lambda: UUID("00000000-0000-4000-8000-000000000452"),
+    )
+    seed = cli_seed_asset_preferences(universe, ("equity:us:aapl",))
+    legacy_subset = (
+        "crypto:btc-usd",
+        "crypto:sol-usd",
+        "equity:us:aapl",
+        "equity:us:amd",
+        "equity:us:googl",
+        "equity:us:msft",
+        "equity:us:nvda",
+        "etf:us:qqq",
+    )
+    legacy_entries = tuple(
+        sorted(
+            (
+                AssetPreferenceEntry(
+                    asset_id=asset_id,
+                    watchlist=True,
+                    favorite=asset_id == "crypto:btc-usd",
+                    scheduled_refresh=index < 4,
+                )
+                for index, asset_id in enumerate(legacy_subset)
+            ),
+            key=lambda item: item.asset_id,
+        )
+    )
+    preference_store.apply(
+        AssetPreferencesUpdate(
+            expected_revision_id=None,
+            expected_fingerprint=seed.fingerprint,
+            entries=legacy_entries,
+        ),
+        seed,
+    )
+
+    monkeypatch.setattr(module, "AaplLocalHttpServer", _CapturingServer)
+    monkeypatch.setattr(module, "wait_for_overview_ready", lambda port: None)
+    monkeypatch.setattr(module, "notify_ready", lambda: None)
+    monkeypatch.setattr(module, "MultiAssetScheduler", _CapturingScheduler)
+
+    arguments = module._parser().parse_args(
+        [
+            "--workspace",
+            str(paths.root),
+            "--schedule-asset",
+            "equity:us:aapl",
+        ]
+    )
+    exit_code = module._serve_after_lock(
+        arguments,
+        (_ALPACA_CREDENTIALS, _SEC_IDENTITY, None),
+        runtime,
+        workspace_root=paths.root,
+        storage_root=paths.storage_root,
+        state_root=paths.state_root,
+    )
+
+    assert exit_code == 0
+    assert len(captured_schedulers) == 1
+    definitions = captured_schedulers[0].registered_job_definitions()
+    expected_definitions = tuple(
+        item.definition
+        for item in build_local_watchlist_jobs(
+            object(),  # type: ignore[arg-type]
+            universe,
+            LocalWatchlistScheduleConfig(
+                timezone="America/Lima",
+                run_at=time(hour=7),
+                crypto_daily_run_at=time(hour=6),
+                market_start=arguments.market_start,
+                market_end_lag_days=1,
+                fundamental_frequency=DataFrequency.QUARTERLY,
+                selected_asset_ids=(),
+                selection_is_explicit=False,
+                include_intraday=True,
+                include_smv_registry=True,
+                include_macro=False,
+                crypto_derivatives_asset_ids=application.list_crypto_derivatives_assets(),
+                sec_cusip_asset_ids=application.list_sec_cusip_assets(),
+            ),
+        )
+    )
+    assert [item.job_id for item in definitions] == [item.job_id for item in expected_definitions]
+    assert len(universe.assets) == 34
+    market_daily = [item for item in definitions if item.domain is ScheduledJobDomain.MARKET_DAILY]
+    assert len(market_daily) == 34
+    assert {item.asset_id for item in market_daily} == {item.asset_id for item in universe.assets}
+    assert [item.job_id for item in definitions if item.asset_id is None] == [
+        "sec:institutional:13f-cycle",
+        "sec:institutional:13f-history",
+        "smv:bvl:registry",
+    ]
+    etf_qqq_jobs = [item for item in definitions if item.asset_id == "etf:us:qqq"]
+    assert [item.domain for item in etf_qqq_jobs] == [ScheduledJobDomain.MARKET_DAILY]
+    tsm_out_of_watchlist = [item for item in definitions if item.asset_id == "equity:us:tsm"]
+    assert {item.domain for item in tsm_out_of_watchlist} == {
+        ScheduledJobDomain.MARKET_DAILY,
+        ScheduledJobDomain.FUNDAMENTALS,
+        ScheduledJobDomain.EVENTS,
+    }
+
+    web_app = captured_apps[0]
+    preferences_view = web_app.asset_preferences()  # type: ignore[attr-defined]
+    assert preferences_view["scheduler_enabled"] is True
+    assert preferences_view["watchlist_count"] == 8
+    assert preferences_view["scheduled_asset_count"] == 34
+    assert preferences_view["scheduled_job_count"] == len(definitions)
+    by_asset = {row["asset_id"]: row for row in preferences_view["assets"]}
+    assert by_asset["equity:us:tsm"]["watchlist"] is False
+    assert by_asset["equity:us:tsm"]["scheduled_refresh"] is False
+    assert by_asset["equity:us:tsm"]["effective_scheduled_refresh"] is True
+    assert len(by_asset["equity:us:tsm"]["job_ids"]) == 4
+
+    no_scheduler_apps: list[object] = []
+
+    class _NoSchedulerServer(_StubServer):
+        def __init__(self, address: tuple[str, int], app_obj: object) -> None:
+            super().__init__(address, app_obj)
+            no_scheduler_apps.append(app_obj)
+
+    monkeypatch.setattr(module, "AaplLocalHttpServer", _NoSchedulerServer)
+    no_scheduler_args = module._parser().parse_args(
+        ["--workspace", str(paths.root), "--no-scheduler"]
+    )
+    assert (
+        module._serve_after_lock(
+            no_scheduler_args,
+            (_ALPACA_CREDENTIALS, _SEC_IDENTITY, None),
+            runtime,
+            workspace_root=paths.root,
+            storage_root=paths.storage_root,
+            state_root=paths.state_root,
+        )
+        == 0
+    )
+    disabled_view = no_scheduler_apps[0].asset_preferences()  # type: ignore[attr-defined]
+    assert disabled_view["scheduler_enabled"] is False
+    assert disabled_view["scheduled_asset_count"] == 0
+    assert disabled_view["scheduled_job_count"] == 0
+    assert all(
+        not row["effective_scheduled_refresh"] and row["job_ids"] == []
+        for row in disabled_view["assets"]
+    )

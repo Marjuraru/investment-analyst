@@ -632,7 +632,7 @@ AssetPreferenceJobFactory = Callable[
 
 
 class AssetPreferencesService:
-    """Coordinate strict preferences with a provider-free scheduler registry update."""
+    """Manage strict preferences without rebuilding or altering the scheduler registry."""
 
     def __init__(
         self,
@@ -640,16 +640,14 @@ class AssetPreferencesService:
         universe: MarketAssetUniverse,
         seed: EffectiveAssetPreferences,
         *,
-        scheduler: MultiAssetScheduler | None,
-        job_factory: AssetPreferenceJobFactory | None,
+        scheduler: MultiAssetScheduler | None = None,
+        job_factory: AssetPreferenceJobFactory | None = None,
     ) -> None:
-        if (scheduler is None) != (job_factory is None):
-            raise ValueError("scheduler and preference job factory must be configured together")
+        del job_factory
         self._store = store
         self._universe = universe
         self._seed = seed
         self._scheduler = scheduler
-        self._job_factory = job_factory
         self._lock = threading.RLock()
 
     def effective(self) -> EffectiveAssetPreferences:
@@ -661,7 +659,7 @@ class AssetPreferencesService:
             return self._view(effective_asset_preferences(self._store.load(), self._seed))
 
     def update(self, request: AssetPreferencesUpdate) -> AssetPreferencesView:
-        """Persist and publish one revision without waiting for providers or financial writes."""
+        """Persist one revision without touching scheduler jobs, providers, or financial writes."""
         with self._lock:
             known_ids = {asset.asset_id for asset in self._universe.assets}
             current_entries = {
@@ -690,22 +688,7 @@ class AssetPreferencesService:
                 )
             )
             normalized_request = request.model_copy(update={"entries": merged_entries})
-            scheduled_ids = tuple(
-                entry.asset_id
-                for entry in normalized_request.entries
-                if entry.scheduled_refresh and entry.asset_id in known_ids
-            )
-            jobs: tuple[RegisteredScheduledJob, ...] | None = None
-            if self._scheduler is not None:
-                if not scheduled_ids:
-                    raise ValueError(
-                        "scheduler-enabled preferences require at least one scheduled asset"
-                    )
-                assert self._job_factory is not None
-                jobs = self._job_factory(scheduled_ids)
-            effective, changed = self._store.apply(normalized_request, self._seed)
-            if changed and jobs is not None:
-                self._scheduler.reconcile_jobs(jobs)
+            effective, _ = self._store.apply(normalized_request, self._seed)
             return self._view(effective)
 
     def _view(self, effective: EffectiveAssetPreferences) -> AssetPreferencesView:
@@ -938,6 +921,7 @@ def _projection(
             }
         )
     )
+    sorted_job_ids = tuple(sorted(job_ids))
     return AssetPreferenceProjection(
         asset_id=asset_id,
         symbol=descriptor.symbol,
@@ -952,8 +936,8 @@ def _projection(
         watchlist=preference.watchlist,
         favorite=preference.favorite,
         scheduled_refresh=preference.scheduled_refresh,
-        effective_scheduled_refresh=preference.scheduled_refresh and scheduler_enabled,
-        job_ids=tuple(sorted(job_ids)),
+        effective_scheduled_refresh=scheduler_enabled and bool(sorted_job_ids),
+        job_ids=sorted_job_ids,
     )
 
 

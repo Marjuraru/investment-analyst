@@ -930,7 +930,7 @@ function assetPreferenceFlags(assetId) {
   return {
     inWatchlist: Boolean(match?.watchlist),
     isFavorite: Boolean(match?.favorite),
-    scheduledRefresh: Boolean(match?.scheduled_refresh),
+    scheduledRefresh: Boolean(match?.effective_scheduled_refresh),
   };
 }
 
@@ -1453,23 +1453,29 @@ function renderAssetPreferences(payload) {
     );
     const watchlist = preferenceToggle(asset, "watchlist", "Watchlist");
     const favorite = preferenceToggle(asset, "favorite", "Favorito");
-    const scheduled = preferenceToggle(asset, "scheduled_refresh", "Actualización programada");
-    row.append(identity, watchlist, favorite, scheduled);
+    const autoStatus = createElement(
+      "span",
+      "preference-toggle",
+      asset.effective_scheduled_refresh ? "Activo" : "Inactivo",
+    );
+    autoStatus.setAttribute(
+      "aria-label",
+      `Actualización automática: ${asset.effective_scheduled_refresh ? "activa" : "inactiva"}`,
+    );
+    row.append(identity, watchlist, favorite, autoStatus);
     const watchlistInput = watchlist.querySelector("input");
     watchlistInput.addEventListener("change", () => {
       const enabled = watchlistInput.checked && asset.available;
-      for (const dependent of [favorite, scheduled]) {
-        const input = dependent.querySelector("input");
-        input.disabled = !enabled;
-        if (!enabled) input.checked = false;
-      }
+      const favoriteInput = favorite.querySelector("input");
+      favoriteInput.disabled = !enabled;
+      if (!enabled) favoriteInput.checked = false;
     });
     list.append(row);
   }
   byId("asset-preferences-summary").textContent =
     `${formatInteger(payload.watchlist_count)} en watchlist · `
     + `${formatInteger(payload.favorite_count)} favoritos · `
-    + `${formatInteger(payload.scheduled_asset_count)} programados efectivos`
+    + `${formatInteger(payload.scheduled_asset_count)} en automático`
     + (payload.scheduler_enabled
       ? ` · ${formatInteger(payload.scheduled_job_count)} trabajos activos`
       : "");
@@ -1477,8 +1483,8 @@ function renderAssetPreferences(payload) {
     ? `Revisión ${payload.revision_id.slice(0, 8)} · ${formatInstant(payload.created_at)}`
     : "Valores efectivos de la configuración CLI; aún no se escribió una revisión.";
   const scopeNotice = payload.scheduler_enabled
-    ? ` · Solo los ${formatInteger(payload.scheduled_asset_count)} activos marcados se actualizan en automático diario (con anual y trimestral independientes cuando la SEC los soporta). El refresco del resto del catálogo es recuperación puntual y la automatización por familia pertenece al siguiente bloque.`
-    : " Scheduler desactivado; la selección programada se conserva.";
+    ? ` · Actualización automática activa para los ${formatInteger(payload.scheduled_asset_count)} activos compatibles del catálogo (con frecuencias soportadas por cada fuente); watchlist y favoritos no alteran la cola.`
+    : " Scheduler desactivado; 0 trabajos efectivos.";
   byId("asset-preferences-status").textContent = `${revisionStatus}${scopeNotice}`;
   renderAssetPreferencesWindow();
   prioritizeAssetSelector(payload);
@@ -1489,14 +1495,22 @@ async function loadAssetPreferences() {
 }
 
 function preferenceEntriesFromForm() {
+  const priorScheduledByAsset = new Map(
+    (Array.isArray(assetPreferencesSnapshot?.assets) ? assetPreferencesSnapshot.assets : [])
+      .filter((item) => item && item.asset_id)
+      .map((item) => [item.asset_id, Boolean(item.scheduled_refresh)]),
+  );
   return [...document.querySelectorAll("#asset-preferences-list .preference-row")]
     .map((row) => {
-      const input = (kind) => row.querySelector(`[data-preference-kind="${kind}"]`).checked;
+      const input = (kind) => Boolean(
+        row.querySelector(`[data-preference-kind="${kind}"]`)?.checked,
+      );
+      const watchlist = input("watchlist");
       return {
         asset_id: row.dataset.assetId,
-        watchlist: input("watchlist"),
-        favorite: input("favorite"),
-        scheduled_refresh: input("scheduled_refresh"),
+        watchlist,
+        favorite: watchlist && input("favorite"),
+        scheduled_refresh: watchlist && Boolean(priorScheduledByAsset.get(row.dataset.assetId)),
       };
     })
     .sort((left, right) => left.asset_id.localeCompare(right.asset_id));

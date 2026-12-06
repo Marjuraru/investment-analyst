@@ -426,7 +426,7 @@ def test_failed_active_state_publish_keeps_old_chain_and_reuses_archive(
     assert len(store.load().archives) == 1
 
 
-def test_service_reconciles_registry_without_running_providers_and_allows_empty_when_disabled(
+def test_service_derives_effective_counts_from_registry_without_rebuilding_jobs(
     tmp_path: Path,
 ) -> None:
     universe = _universe()
@@ -462,11 +462,25 @@ def test_service_reconciles_registry_without_running_providers_and_allows_empty_
             for asset_id in asset_ids
         )
 
+    all_ids = tuple(sorted(item.asset_id for item in universe.assets))
     scheduler = MultiAssetScheduler(
-        jobs(("equity:us:aapl",)),
+        (
+            *jobs(all_ids),
+            RegisteredScheduledJob(
+                ScheduledJobDefinition(
+                    job_id="test:global:catalog",
+                    asset_id=None,
+                    provider="test",
+                    domain=ScheduledJobDomain.CATALOG,
+                    data_frequency="daily-check",
+                ),
+                run,
+            ),
+        ),
         MultiAssetScheduleStateStore(tmp_path / "schedule.json"),
         clock=lambda: datetime(2026, 8, 2, hour=6, tzinfo=UTC),
     )
+    initial_definitions = scheduler.registered_job_definitions()
     store = AssetPreferencesStore(
         tmp_path / "preferences.json",
         clock=lambda: datetime(2026, 8, 2, hour=1, tzinfo=UTC),
@@ -480,6 +494,10 @@ def test_service_reconciles_registry_without_running_providers_and_allows_empty_
     )
     initial = service.view()
     assert all(item.schema_version == "asset-preference-projection-v1" for item in initial.assets)
+    assert initial.scheduled_asset_count == len(universe.assets)
+    assert initial.scheduled_job_count == len(universe.assets) + 1
+    assert all(item.effective_scheduled_refresh for item in initial.assets)
+
     updated = service.update(
         _update(
             _entries("crypto:btc-usd"),
@@ -489,20 +507,28 @@ def test_service_reconciles_registry_without_running_providers_and_allows_empty_
     )
 
     assert provider_calls == 0
-    assert factory_calls[-1] == ("crypto:btc-usd",)
-    assert tuple(item.asset_id for item in scheduler.registered_job_definitions()) == (
-        "crypto:btc-usd",
-    )
-    assert updated.scheduled_job_count == 1
-    with pytest.raises(ValueError, match="at least one scheduled asset"):
-        service.update(
-            _update(
-                (),
-                revision_id=updated.revision_id,
-                fingerprint=updated.fingerprint,
-            )
+    assert len(factory_calls) == 1
+    assert scheduler.registered_job_definitions() == initial_definitions
+    assert updated.watchlist_count == 1
+    assert updated.scheduled_asset_count == len(universe.assets)
+    assert updated.scheduled_job_count == len(universe.assets) + 1
+    non_watchlist = next(item for item in updated.assets if item.asset_id == "equity:us:aapl")
+    assert non_watchlist.watchlist is False
+    assert non_watchlist.scheduled_refresh is False
+    assert non_watchlist.effective_scheduled_refresh is True
+    assert non_watchlist.job_ids == ("test:equity:us:aapl:market-daily",)
+
+    emptied = service.update(
+        _update(
+            (),
+            revision_id=updated.revision_id,
+            fingerprint=updated.fingerprint,
         )
-    assert service.view().revision_id == updated.revision_id
+    )
+    assert emptied.watchlist_count == 0
+    assert emptied.scheduled_asset_count == len(universe.assets)
+    assert emptied.scheduled_job_count == len(universe.assets) + 1
+    assert scheduler.registered_job_definitions() == initial_definitions
 
     disabled_store = AssetPreferencesStore(tmp_path / "disabled.json")
     disabled = AssetPreferencesService(
@@ -518,6 +544,7 @@ def test_service_reconciles_registry_without_running_providers_and_allows_empty_
     )
     assert disabled_aapl.scheduled_refresh is True
     assert disabled_aapl.effective_scheduled_refresh is False
+    assert disabled_aapl.job_ids == ()
     assert disabled_initial.scheduled_asset_count == 0
     assert disabled_initial.scheduled_job_count == 0
     empty = disabled.update(
@@ -529,6 +556,7 @@ def test_service_reconciles_registry_without_running_providers_and_allows_empty_
     )
     assert empty.watchlist_count == 0
     assert empty.scheduled_asset_count == 0
+    assert empty.scheduled_job_count == 0
     assert empty.scheduler_enabled is False
 
 

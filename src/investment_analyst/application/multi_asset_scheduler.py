@@ -1074,7 +1074,13 @@ class MultiAssetScheduler:
             jobs = self._jobs_snapshot()
             state = self._recover_interrupted(now, self._store.load(), completed)
             status = self._status_at(now, state, jobs)
-            due_ids = tuple(item.definition.job_id for item in status.jobs if item.due)
+            due_ids = tuple(
+                item.definition.job_id
+                for item in sorted(
+                    (entry for entry in status.jobs if entry.due),
+                    key=lambda entry: self._due_job_sort_key(entry.definition, now),
+                )
+            )
             registry = {item.definition.job_id: item for item in jobs}
             for job_id in due_ids:
                 if operation_control is not None:
@@ -1487,6 +1493,15 @@ class MultiAssetScheduler:
             ),
             issues=tuple(dict.fromkeys(issues)),
         )
+
+    @staticmethod
+    def _due_job_sort_key(
+        definition: ScheduledJobDefinition,
+        now: datetime,
+    ) -> tuple[datetime, str]:
+        """Order due jobs by UTC-converted local schedule with deterministic job_id tiebreak."""
+        local_date = now.astimezone(ZoneInfo(definition.timezone)).date()
+        return (definition.scheduled_for(local_date), definition.job_id)
 
     @staticmethod
     def _retry_delay_seconds(definition: ScheduledJobDefinition, attempt_number: int) -> int:

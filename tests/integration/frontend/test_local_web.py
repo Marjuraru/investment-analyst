@@ -127,6 +127,7 @@ from investment_analyst.application.asset_preferences import (
     AssetPreferenceEntry,
     AssetPreferencesService,
     AssetPreferencesStore,
+    AssetPreferencesUpdate,
     cli_seed_asset_preferences,
 )
 from investment_analyst.application.btc_intraday_models import (
@@ -186,7 +187,7 @@ from investment_analyst.application.peru_registry import (
     BvlRegistryRefreshSummary,
 )
 from investment_analyst.application.read_cache_policy import DEFAULT_MAX_CACHE_ENTRIES
-from investment_analyst.application.runtime import StorageLocationRequest
+from investment_analyst.application.runtime import ApplicationRuntime, StorageLocationRequest
 from investment_analyst.application.sec_declared_activity_refresh_models import (
     SecDeclaredActivityRefreshRequest,
     SecDeclaredActivityRefreshSummary,
@@ -225,6 +226,10 @@ from investment_analyst.evidence.sec_institutional_observations.models import (
     InstitutionalObservationSummaryQueryResult,
 )
 from investment_analyst.frontend import local_web as local_web_module
+from investment_analyst.frontend.local_schedule_jobs import (
+    LocalWatchlistScheduleConfig,
+    build_local_watchlist_jobs,
+)
 from investment_analyst.frontend.local_web import (
     _ASSETS,
     _MAX_READ_CACHE_ENTRIES,
@@ -2123,12 +2128,15 @@ def test_local_assets_use_spanish_accessible_contextual_presentation() -> None:
     assert 'id="asset-preferences-form"' in html
     assert 'role="group" aria-label="Preferencias por activo"' in html
     assert 'id="asset-preferences-status" role="status" aria-live="polite"' in html
+    assert "Programado" not in html
+    assert "<span>Automático</span>" in html
+    assert 'data-preference-kind="scheduled_refresh"' not in javascript
     assert 'api("/api/v1/asset-preferences")' in javascript
     assert 'method: "PUT"' in javascript
-    assert "programados efectivos" in javascript
+    assert "en automático" in javascript
     assert "trabajos activos" in javascript
-    assert "recuperación puntual" in javascript
-    assert "Scheduler desactivado; la selección programada se conserva." in javascript
+    assert "watchlist y favoritos no alteran la cola" in javascript
+    assert "Scheduler desactivado; 0 trabajos efectivos." in javascript
     assert "scheduler desactivado; 0 trabajos efectivos" in javascript
     assert "localStorage.setItem" in javascript
     assert "asset-preferences" not in "".join(
@@ -3098,16 +3106,209 @@ def test_preference_update_and_overview_do_not_wait_for_active_provider(
 
     assert update_status == 200
     assert updated["scheduled_job_count"] == 1
+    assert updated["scheduled_asset_count"] == 1
+    updated_by_id = {row["asset_id"]: row for row in updated["assets"]}
+    assert updated_by_id["equity:us:aapl"]["effective_scheduled_refresh"] is True
+    assert updated_by_id["crypto:btc-usd"]["watchlist"] is True
+    assert updated_by_id["crypto:btc-usd"]["effective_scheduled_refresh"] is False
     assert overview_status == 200
-    assert overview["scheduler"]["jobs"][0]["definition"]["asset_id"] == "crypto:btc-usd"
+    assert overview["scheduler"]["jobs"][0]["definition"]["asset_id"] == "equity:us:aapl"
     assert elapsed < 2.5
     assert compact_status == 200
     assert compact["schema_version"] == "operational-overview-snapshot-v1"
     assert compact["scheduled_job_count"] == 1
+    assert compact["scheduled_asset_count"] == 1
     assert len(json.dumps(compact).encode()) < 20_000
     assert compact_elapsed < 0.1
     assert provider_calls == 1
     assert not tick.is_alive()
+
+
+def test_full_catalog_preferences_v1_compatibility_empty_watchlist_and_no_scheduler(
+    tmp_path: Path,
+) -> None:
+    runtime = ApplicationRuntime.create_default()
+    real_application = InvestmentAnalystApplication(runtime)
+    universe = real_application.list_market_assets()
+    runner = _FakeRunner()
+    application = _FakeApplication()
+    controller = AaplLocalController(
+        runner,
+        application,
+        workspace=tmp_path / "workspace",
+        alpaca_credentials=AlpacaCredentials(api_key="test-key", secret_key="test-secret"),
+        sec_identity=SecEdgarIdentity("Investment Analyst tests@example.com"),
+    )
+    config = LocalWatchlistScheduleConfig(
+        timezone="America/Lima",
+        run_at=datetime(2026, 8, 2, 7, 0, tzinfo=UTC).time(),
+        crypto_daily_run_at=datetime(2026, 8, 2, 6, 0, tzinfo=UTC).time(),
+        market_start=date(2025, 1, 1),
+        market_end_lag_days=1,
+        fundamental_frequency=DataFrequency.QUARTERLY,
+        selected_asset_ids=(),
+        selection_is_explicit=False,
+        include_intraday=True,
+        include_smv_registry=True,
+        include_macro=False,
+        crypto_derivatives_asset_ids=real_application.list_crypto_derivatives_assets(),
+        sec_cusip_asset_ids=real_application.list_sec_cusip_assets(),
+    )
+    jobs = build_local_watchlist_jobs(controller, universe, config)
+    scheduler = MultiAssetScheduler(
+        jobs,
+        MultiAssetScheduleStateStore(tmp_path / "state/schedule.json"),
+        clock=lambda: datetime(2026, 8, 2, hour=12, minute=5, tzinfo=UTC),
+    )
+    store = AssetPreferencesStore(
+        tmp_path / "state/preferences.json",
+        clock=lambda: datetime(2026, 8, 2, hour=12, minute=6, tzinfo=UTC),
+    )
+    seed = cli_seed_asset_preferences(universe, ("equity:us:aapl",))
+    legacy_entries = (
+        AssetPreferenceEntry(
+            asset_id="crypto:btc-usd",
+            watchlist=True,
+            favorite=True,
+            scheduled_refresh=True,
+        ),
+        AssetPreferenceEntry(
+            asset_id="equity:us:aapl",
+            watchlist=True,
+            favorite=False,
+            scheduled_refresh=True,
+        ),
+    )
+    persisted, _ = store.apply(
+        AssetPreferencesUpdate(
+            expected_revision_id=None,
+            expected_fingerprint=seed.fingerprint,
+            entries=legacy_entries,
+        ),
+        seed,
+    )
+    preferences = AssetPreferencesService(
+        store,
+        universe,
+        seed,
+        scheduler=scheduler,
+        job_factory=None,
+    )
+    initial_definitions = scheduler.registered_job_definitions()
+    web = AaplLocalWebApplication(controller, scheduler, asset_preferences=preferences)
+
+    with _server(web) as (_, root):
+        get_status, view, _ = _json_request(Request(f"{root}/api/v1/asset-preferences"))
+        assert get_status == 200
+        assert view["scheduler_enabled"] is True
+        assert view["watchlist_count"] == 2
+        assert view["favorite_count"] == 1
+        assert view["scheduled_asset_count"] == len(universe.assets) == 34
+        assert view["scheduled_job_count"] == len(initial_definitions)
+        assert all(
+            row["effective_scheduled_refresh"] and len(row["job_ids"]) >= 1
+            for row in view["assets"]
+        )
+
+        removed_watchlist_payload = json.dumps(
+            {
+                "schema_version": "asset-preferences-update-v1",
+                "expected_revision_id": view["revision_id"],
+                "expected_fingerprint": view["fingerprint"],
+                "entries": [
+                    {
+                        "asset_id": "crypto:btc-usd",
+                        "watchlist": True,
+                        "favorite": True,
+                        "scheduled_refresh": True,
+                    },
+                    {
+                        "asset_id": "equity:us:aapl",
+                        "watchlist": False,
+                        "favorite": False,
+                        "scheduled_refresh": False,
+                    },
+                ],
+            }
+        ).encode()
+        put_status, after_remove, _ = _json_request(
+            Request(
+                f"{root}/api/v1/asset-preferences",
+                data=removed_watchlist_payload,
+                headers={"Content-Type": "application/json"},
+                method="PUT",
+            )
+        )
+        assert put_status == 200
+        assert after_remove["watchlist_count"] == 1
+        assert after_remove["scheduled_asset_count"] == 34
+        assert after_remove["scheduled_job_count"] == len(initial_definitions)
+
+        conflict_status, conflict_body, _ = _json_request(
+            Request(
+                f"{root}/api/v1/asset-preferences",
+                data=removed_watchlist_payload,
+                headers={"Content-Type": "application/json"},
+                method="PUT",
+            )
+        )
+        assert conflict_status == 409
+        assert conflict_body["error"]["code"] == "asset_preferences_conflict"
+
+        empty_payload = json.dumps(
+            {
+                "schema_version": "asset-preferences-update-v1",
+                "expected_revision_id": after_remove["revision_id"],
+                "expected_fingerprint": after_remove["fingerprint"],
+                "entries": [],
+            }
+        ).encode()
+        empty_status, after_empty, _ = _json_request(
+            Request(
+                f"{root}/api/v1/asset-preferences",
+                data=empty_payload,
+                headers={"Content-Type": "application/json"},
+                method="PUT",
+            )
+        )
+        assert empty_status == 200
+        assert after_empty["watchlist_count"] == 0
+        assert after_empty["scheduled_asset_count"] == 34
+        assert after_empty["scheduled_job_count"] == len(initial_definitions)
+        _, compact_ov, _ = _json_request(Request(f"{root}/api/v1/overview"))
+        assert compact_ov["watchlist_asset_count"] == 0
+        assert compact_ov["scheduled_asset_count"] == 34
+        assert compact_ov["scheduled_job_count"] == len(initial_definitions)
+
+    assert scheduler.registered_job_definitions() == initial_definitions
+    assert len(store.load_history()) == 3
+    assert persisted.revision_id == store.load_history()[0].revision_id
+
+    disabled_preferences = AssetPreferencesService(
+        store,
+        universe,
+        seed,
+        scheduler=None,
+        job_factory=None,
+    )
+    disabled_web = AaplLocalWebApplication(
+        controller,
+        None,
+        asset_preferences=disabled_preferences,
+    )
+    with _server(disabled_web) as (_, root):
+        _, disabled_view, _ = _json_request(Request(f"{root}/api/v1/asset-preferences"))
+        _, disabled_compact, _ = _json_request(Request(f"{root}/api/v1/overview"))
+    assert disabled_view["scheduler_enabled"] is False
+    assert disabled_view["scheduled_asset_count"] == 0
+    assert disabled_view["scheduled_job_count"] == 0
+    assert all(
+        not row["effective_scheduled_refresh"] and row["job_ids"] == []
+        for row in disabled_view["assets"]
+    )
+    assert disabled_compact["scheduler_enabled"] is False
+    assert disabled_compact["scheduled_asset_count"] == 0
+    assert disabled_compact["scheduled_job_count"] == 0
 
 
 def test_local_api_exposes_empty_persistent_alert_inbox(tmp_path: Path) -> None:
