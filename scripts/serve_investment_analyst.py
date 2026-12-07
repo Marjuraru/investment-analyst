@@ -42,8 +42,6 @@ from investment_analyst.application.asset_preferences import (
     AssetPreferencesService,
     AssetPreferencesStore,
     cli_seed_asset_preferences,
-    effective_asset_preferences,
-    scheduled_available_asset_ids,
 )
 from investment_analyst.application.crypto_derivatives_models import (
     CryptoDerivativesRefreshRequest,
@@ -57,7 +55,6 @@ from investment_analyst.application.manual_operations import (
 from investment_analyst.application.multi_asset_scheduler import (
     MultiAssetScheduler,
     MultiAssetScheduleStateStore,
-    RegisteredScheduledJob,
 )
 from investment_analyst.application.operational_alerts import (
     OperationalAlertMonitor,
@@ -356,7 +353,8 @@ def _serve_after_lock(
         refresh_mode=(
             AaplRefreshMode.FULL if arguments.refresh_mode == "full" else AaplRefreshMode.AUTO
         ),
-        selected_asset_ids=selected_asset_ids,
+        selected_asset_ids=(),
+        selection_is_explicit=False,
         include_intraday=not arguments.no_schedule_intraday,
         include_smv_registry=not arguments.no_schedule_smv,
         include_macro=fred_api_key is not None and not arguments.no_schedule_macro,
@@ -368,33 +366,15 @@ def _serve_after_lock(
         controller.market_assets(),
         selected_asset_ids,
     )
-    initial_preferences = effective_asset_preferences(
-        preference_store.load(),
-        preference_seed,
-    )
-
-    def jobs_for_preferences(
-        asset_ids: tuple[str, ...],
-    ) -> tuple[RegisteredScheduledJob, ...]:
-        return build_local_watchlist_jobs(
-            controller,
-            controller.market_assets(),
-            schedule_config.model_copy(
-                update={
-                    "selected_asset_ids": asset_ids,
-                    "selection_is_explicit": True,
-                }
-            ),
-        )
+    # Validate persisted preferences on startup without letting them constrain the catalog schedule.
+    preference_store.load()
 
     if not arguments.no_scheduler:
-        scheduled_asset_ids = scheduled_available_asset_ids(
-            initial_preferences,
+        jobs = build_local_watchlist_jobs(
+            controller,
             controller.market_assets(),
+            schedule_config,
         )
-        if not scheduled_asset_ids:
-            raise ValueError("scheduler-enabled preferences require at least one scheduled asset")
-        jobs = jobs_for_preferences(scheduled_asset_ids)
         schedule_store = MultiAssetScheduleStateStore(state_root / _SCHEDULE_STATE_FILE)
         schedule_attempts = schedule_store.load().attempts
         alert_monitor = OperationalAlertMonitor(alert_store)
@@ -445,7 +425,7 @@ def _serve_after_lock(
         controller.market_assets(),
         preference_seed,
         scheduler=scheduler,
-        job_factory=jobs_for_preferences if scheduler is not None else None,
+        job_factory=None,
     )
 
     ml_reports = MlResearchReportService(arguments.ml_results_root)

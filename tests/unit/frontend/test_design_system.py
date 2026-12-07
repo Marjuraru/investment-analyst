@@ -5661,3 +5661,59 @@ def test_listed_company_report_reset_clears_stale_ratio_cards() -> None:
     assert "renderFundamentalRatios(null);" in reset
     ratios = _extract_js_function(analysis, "renderFundamentalRatios")
     assert 'target.removeAttribute("title");' in ratios
+
+
+def _check_preferences_form_retires_programado_and_keeps_v1_compatibility(
+    index_html: str,
+    app_core: str,
+) -> None:
+    panel_start = index_html.index('id="asset-preferences-panel"')
+    panel_end = index_html.index("</details>", panel_start)
+    panel_html = index_html[panel_start:panel_end]
+    assert "Programado" not in panel_html
+    assert "<span>Watchlist</span>" in panel_html
+    assert "<span>Favorito</span>" in panel_html
+    assert "<span>Automático</span>" in panel_html
+
+    render_fn = _extract_js_function(app_core, "renderAssetPreferences")
+    assert "Programado" not in render_fn
+    assert 'data-preference-kind="scheduled_refresh"' not in app_core
+    assert '"scheduled_refresh"' not in render_fn
+    assert "asset.effective_scheduled_refresh" in render_fn
+
+    form_fn = _extract_js_function(app_core, "preferenceEntriesFromForm")
+    assert 'document.querySelectorAll("#asset-preferences-list .preference-row")' in form_fn
+    assert ".slice(" not in form_fn
+    assert "scheduled_refresh:" in form_fn
+    assert "priorScheduledByAsset" in form_fn
+
+
+def test_preferences_form_retires_programado_and_keeps_v1_compatibility() -> None:
+    _check_preferences_form_retires_programado_and_keeps_v1_compatibility(
+        INDEX_HTML,
+        _read("app-core.js"),
+    )
+
+
+def test_probe_preferences_form_rule_catches_reintroduced_programado_control() -> None:
+    app_core = _read("app-core.js")
+    _check_preferences_form_retires_programado_and_keeps_v1_compatibility(INDEX_HTML, app_core)
+    corrupted_html = INDEX_HTML.replace("<span>Automático</span>", "<span>Programado</span>", 1)
+    assert corrupted_html != INDEX_HTML
+    with pytest.raises(AssertionError):
+        _check_preferences_form_retires_programado_and_keeps_v1_compatibility(
+            corrupted_html,
+            app_core,
+        )
+    corrupted_js = app_core.replace(
+        'const favorite = preferenceToggle(asset, "favorite", "Favorito");',
+        'const favorite = preferenceToggle(asset, "favorite", "Favorito");\n'
+        '    const scheduled = preferenceToggle(asset, "scheduled_refresh", "Programado");',
+        1,
+    )
+    assert corrupted_js != app_core
+    with pytest.raises(AssertionError):
+        _check_preferences_form_retires_programado_and_keeps_v1_compatibility(
+            INDEX_HTML,
+            corrupted_js,
+        )

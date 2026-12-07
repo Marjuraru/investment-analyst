@@ -1901,3 +1901,187 @@ def test_interrupted_crypto_attempt_is_recovered_without_a_second_writer(
     assert recovered[0].failure.category == "interrupted_job"
     assert store.load().attempts == (recovered[0],)
     assert scheduler.status().jobs[0].health is ScheduledJobHealth.RETRY_WAIT
+
+
+def test_late_start_prioritizes_due_jobs_by_utc_schedule_with_job_id_tiebreak(
+    tmp_path: Path,
+) -> None:
+    now = datetime(2026, 12, 6, 12, 30, tzinfo=UTC)
+    calls: list[str] = []
+
+    def run(invocation: ScheduledJobInvocation) -> ScheduledJobExecution:
+        calls.append(invocation.definition.job_id)
+        return _execution(invocation)
+
+    definitions = (
+        _definition("alpaca:equity:us:aapl:market-daily"),
+        _definition("sec:equity:us:aapl:fundamentals-quarterly").model_copy(
+            update={
+                "provider": "sec-edgar",
+                "domain": ScheduledJobDomain.FUNDAMENTALS,
+                "run_at": time(hour=7, minute=15),
+            }
+        ),
+        _crypto_daily_definition(job_id="coinbase:crypto:sol-usd:market-daily"),
+        _definition("deribit:crypto:btc-usd:crypto-derivatives").model_copy(
+            update={
+                "asset_id": "crypto:btc-usd",
+                "provider": "deribit",
+                "domain": ScheduledJobDomain.CRYPTO_DERIVATIVES,
+                "run_at": time(hour=7, minute=10),
+            }
+        ),
+        _crypto_daily_definition(job_id="coinbase:crypto:btc-usd:market-daily"),
+        ScheduledJobDefinition(
+            job_id="utc:early:market-daily",
+            asset_id="crypto:eth-usd",
+            provider="test-provider",
+            domain=ScheduledJobDomain.MARKET_DAILY,
+            data_frequency="day_1",
+            timezone="UTC",
+            run_at=time(hour=10, minute=30),
+        ),
+        ScheduledJobDefinition(
+            job_id="utc:future:market-daily",
+            asset_id="crypto:ada-usd",
+            provider="test-provider",
+            domain=ScheduledJobDomain.MARKET_DAILY,
+            data_frequency="day_1",
+            timezone="UTC",
+            run_at=time(hour=15, minute=0),
+        ),
+    )
+    scheduler = MultiAssetScheduler(
+        tuple(RegisteredScheduledJob(definition, run) for definition in definitions),
+        MultiAssetScheduleStateStore(tmp_path / "late-priority.json"),
+        clock=lambda: now,
+    )
+
+    completed = scheduler.tick()
+
+    expected_order = [
+        "utc:early:market-daily",
+        "coinbase:crypto:btc-usd:market-daily",
+        "coinbase:crypto:sol-usd:market-daily",
+        "alpaca:equity:us:aapl:market-daily",
+        "deribit:crypto:btc-usd:crypto-derivatives",
+        "sec:equity:us:aapl:fundamentals-quarterly",
+    ]
+    assert calls == expected_order
+    assert [attempt.definition.job_id for attempt in completed] == expected_order
+    assert "utc:future:market-daily" not in calls
+    status = scheduler.status()
+    assert [item.definition.job_id for item in status.jobs] == sorted(
+        definition.job_id for definition in definitions
+    )
+
+
+def test_late_start_expanded_catalog_preserves_progress_retries_and_single_writer(
+    tmp_path: Path,
+) -> None:
+    store = MultiAssetScheduleStateStore(tmp_path / "expanded-queue.json")
+    aapl_daily = _definition("alpaca:equity:us:aapl:market-daily")
+    btc_daily = _crypto_daily_definition(job_id="coinbase:crypto:btc-usd:market-daily")
+    sol_daily = _crypto_daily_definition(job_id="coinbase:crypto:sol-usd:market-daily")
+    msft_daily = _definition("alpaca:equity:us:msft:market-daily").model_copy(
+        update={"asset_id": "equity:us:msft"}
+    )
+    msft_fundamentals = ScheduledJobDefinition(
+        job_id="sec:equity:us:msft:fundamentals-quarterly",
+        asset_id="equity:us:msft",
+        provider="sec-edgar",
+        domain=ScheduledJobDomain.FUNDAMENTALS,
+        data_frequency="quarterly",
+        timezone="America/Lima",
+        run_at=time(hour=7, minute=15),
+        max_attempts_per_day=3,
+        retry_backoff_seconds=60,
+    )
+
+    prior_day_at = datetime(2026, 7, 28, 12, 0, tzinfo=UTC)
+    store.write_attempt(
+        _succeeded_attempt(aapl_daily, attempt_id=UUID(int=1), scheduled_for=prior_day_at)
+    )
+    today_seven_am = datetime(2026, 7, 29, 12, 0, tzinfo=UTC)
+    today_six_am = datetime(2026, 7, 29, 11, 0, tzinfo=UTC)
+    store.write_attempt(
+        _succeeded_attempt(aapl_daily, attempt_id=UUID(int=2), scheduled_for=today_seven_am)
+    )
+    store.write_attempt(
+        ScheduledJobAttempt(
+            attempt_id=UUID(int=3),
+            definition=btc_daily,
+            local_date=date(2026, 7, 29),
+            scheduled_for=today_six_am,
+            attempt_number=1,
+            status=ScheduledJobAttemptStatus.RUNNING,
+            started_at=today_six_am,
+        )
+    )
+
+    now = datetime(2026, 7, 29, 13, 0, tzinfo=UTC)
+    execution_order: list[str] = []
+    active_count = 0
+    max_active_count = 0
+    msft_calls = 0
+
+    def run(invocation: ScheduledJobInvocation) -> ScheduledJobExecution:
+        nonlocal active_count, max_active_count, msft_calls
+        active_count += 1
+        max_active_count = max(max_active_count, active_count)
+        try:
+            job_id = invocation.definition.job_id
+            execution_order.append(job_id)
+            if job_id == msft_daily.job_id:
+                msft_calls += 1
+                if msft_calls == 1:
+                    raise ScheduledJobRunError(
+                        scheduled_job_failure(
+                            ScheduledJobFailureCategory.TRANSIENT_HTTP,
+                            "temporary 503",
+                        )
+                    )
+            return _execution(invocation)
+        finally:
+            active_count -= 1
+
+    definitions = (aapl_daily, btc_daily, sol_daily, msft_daily, msft_fundamentals)
+    scheduler = MultiAssetScheduler(
+        tuple(RegisteredScheduledJob(definition, run) for definition in definitions),
+        store,
+        clock=lambda: now,
+    )
+
+    first_tick = scheduler.tick()
+
+    assert max_active_count == 1
+    assert execution_order == [
+        sol_daily.job_id,
+        msft_daily.job_id,
+        msft_fundamentals.job_id,
+    ]
+    assert first_tick[0].definition.job_id == btc_daily.job_id
+    assert first_tick[0].status is ScheduledJobAttemptStatus.FAILED
+    assert first_tick[0].failure is not None
+    assert first_tick[0].failure.category is ScheduledJobFailureCategory.INTERRUPTED
+    assert aapl_daily.job_id not in execution_order
+
+    now = now + timedelta(seconds=30)
+    assert scheduler.tick() == ()
+
+    now = now + timedelta(seconds=31)
+    retry_tick = scheduler.tick()
+    assert [item.definition.job_id for item in retry_tick] == [
+        btc_daily.job_id,
+        msft_daily.job_id,
+    ]
+    assert all(item.status is ScheduledJobAttemptStatus.SUCCEEDED for item in retry_tick)
+
+    reopened = MultiAssetScheduler(
+        tuple(RegisteredScheduledJob(definition, run) for definition in definitions),
+        MultiAssetScheduleStateStore(tmp_path / "expanded-queue.json"),
+        clock=lambda: now + timedelta(minutes=10),
+    )
+    assert reopened.tick() == ()
+    assert len(reopened.status().jobs) == len(definitions)
+    assert reopened.status().current_count == len(definitions)
