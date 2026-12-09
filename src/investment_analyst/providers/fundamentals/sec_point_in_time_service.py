@@ -7,9 +7,19 @@ from datetime import UTC, date, datetime
 from uuid import UUID
 
 from investment_analyst.core.models import DataFrequency, DataQuality, NormalizedObservation
-from investment_analyst.providers.asset_config import SecAssetConfiguration
+from investment_analyst.providers.asset_config import (
+    SecAccountingStandard,
+    SecAssetConfiguration,
+)
 from investment_analyst.providers.fundamentals.sec_companyfacts_normalizer import (
+    SecCompanyFactsNormalizationError,
+    sec_expected_observation_transformation_version,
     sec_transformation_version,
+)
+from investment_analyst.providers.fundamentals.sec_fact_models import (
+    REVENUE_ALIAS_TRANSFORMATION_VERSION,
+    REVENUE_FIELD_NAME,
+    resolve_sec_fact_definition,
 )
 from investment_analyst.providers.fundamentals.sec_query_models import (
     SecFundamentalAmbiguityPolicy,
@@ -166,7 +176,7 @@ class SecIssuerFundamentalPointInTimeService:
             if not _appears_in_scope(
                 observation,
                 request,
-                source_id=self._configuration.companyfacts_source_id,
+                configuration=self._configuration,
                 transformation_version=self._transformation_version,
             ):
                 continue
@@ -181,6 +191,11 @@ class SecIssuerFundamentalPointInTimeService:
             if not _period_in_range(observation.period_end.date(), request):
                 continue
             parsed = _parse_record_key(observation)
+            _validate_parsed_observation(
+                observation,
+                parsed,
+                configuration=self._configuration,
+            )
             candidates.append(_selected_fact(observation, parsed, superseded_count=0))
         return candidates
 
@@ -312,20 +327,69 @@ def _appears_in_scope(
     observation: NormalizedObservation,
     request: SecFundamentalQuery,
     *,
-    source_id: str,
+    configuration: SecAssetConfiguration,
     transformation_version: str,
 ) -> bool:
     if observation.field_name not in _ALLOWED_FIELDS:
         return False
-    if observation.source.source_id != source_id:
+    if observation.source.source_id != configuration.companyfacts_source_id:
         return False
-    if observation.transformation_version != transformation_version:
+    if observation.transformation_version == REVENUE_ALIAS_TRANSFORMATION_VERSION:
+        if observation.field_name != REVENUE_FIELD_NAME:
+            raise MalformedSecFundamentalObservationError(
+                "US GAAP revenue alias observation must use fundamental.revenue"
+            )
+        if configuration.accounting_standard is not SecAccountingStandard.US_GAAP:
+            raise MalformedSecFundamentalObservationError(
+                "US GAAP revenue alias observation cannot apply to non-US-GAAP issuer"
+            )
+    elif observation.transformation_version != transformation_version:
         return False
     if observation.quality is not DataQuality.VALID:
         return False
     if observation.frequency is not request.frequency:
         return False
     return observation.available_at <= request.known_at
+
+
+def _validate_parsed_observation(
+    observation: NormalizedObservation,
+    parsed: _ParsedRecordKey,
+    *,
+    configuration: SecAssetConfiguration,
+) -> None:
+    if parsed.taxonomy != configuration.accounting_standard.value:
+        raise MalformedSecFundamentalObservationError(
+            "SEC observation taxonomy does not match its configured issuer"
+        )
+    try:
+        definition = resolve_sec_fact_definition(
+            observation.field_name,
+            taxonomy=parsed.taxonomy,
+            tag=parsed.tag,
+        )
+    except ValueError as error:
+        raise MalformedSecFundamentalObservationError(
+            f"SEC observation {observation.observation_id} uses an unsupported field"
+        ) from error
+    if parsed.tag != definition.tag:
+        raise MalformedSecFundamentalObservationError(
+            f"SEC observation {observation.observation_id} tag does not match its field definition"
+        )
+    try:
+        expected_version = sec_expected_observation_transformation_version(
+            taxonomy=parsed.taxonomy,
+            field_name=observation.field_name,
+            tag=parsed.tag,
+            configuration=configuration,
+        )
+    except SecCompanyFactsNormalizationError as error:
+        raise MalformedSecFundamentalObservationError(str(error)) from error
+    if observation.transformation_version != expected_version:
+        raise MalformedSecFundamentalObservationError(
+            f"SEC observation {observation.observation_id} "
+            "transformation version does not match its evidence"
+        )
 
 
 SecAaplFundamentalPointInTimeService = SecIssuerFundamentalPointInTimeService

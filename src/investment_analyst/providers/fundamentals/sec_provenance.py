@@ -11,7 +11,8 @@ from investment_analyst.core.models import NormalizedObservation, RawRecord
 from investment_analyst.providers.asset_config import SecAssetConfiguration
 from investment_analyst.providers.fundamentals.sec_companyfacts_normalizer import (
     SecCompanyFactsNormalizer,
-    sec_fact_to_observation,
+    SecValidatedSnapshotPair,
+    sec_fact_to_observation_from_pair,
 )
 from investment_analyst.storage import LocalStorage
 from investment_analyst.storage.sec_provenance_evidence import SecProvenanceEvidenceStore
@@ -43,6 +44,9 @@ class SecAcquisitionProvenanceResolver:
         self._configuration = configuration
         self._normalizer = normalizer
         self._cache: OrderedDict[tuple[str, UUID, datetime], dict[UUID, NormalizedObservation]] = (
+            OrderedDict()
+        )
+        self._pair_cache: OrderedDict[tuple[UUID, str, UUID, str], SecValidatedSnapshotPair] = (
             OrderedDict()
         )
 
@@ -142,19 +146,40 @@ class SecAcquisitionProvenanceResolver:
         if cached is not None:
             self._cache.move_to_end(key)
             return cached
-        if submissions.source.checksum_sha256 != self._expected_submissions_checksum(
+        expected_submissions_checksum = self._expected_submissions_checksum(
             artifact, submissions.record_id
-        ):
+        )
+        if submissions.source.checksum_sha256 != expected_submissions_checksum:
             raise SecProvenanceUnavailableError("submissions payload differs from evidence")
-        extraction = self._normalizer.extract(original, submissions, normalized_at=normalized_at)
+        pair_key = (
+            original.record_id,
+            artifact.original_raw_sha256,
+            submissions.record_id,
+            expected_submissions_checksum,
+        )
+        validated_pair = self._pair_cache.get(pair_key)
+        if validated_pair is not None:
+            self._pair_cache.move_to_end(pair_key)
+        else:
+            validated_pair = self._normalizer.validate_snapshot_pair(original, submissions)
+            self._pair_cache[pair_key] = validated_pair
+            while len(self._pair_cache) > _MAX_CACHED_GROUPS:
+                self._pair_cache.popitem(last=False)
+        extraction = self._normalizer.extract_from_validated_pair(
+            original,
+            submissions,
+            normalized_at=normalized_at,
+            validated_pair=validated_pair,
+        )
         rebuilt = {
             item.observation_id: item
             for item in (
-                sec_fact_to_observation(
+                sec_fact_to_observation_from_pair(
                     fact,
                     original,
                     submissions,
                     normalized_at=normalized_at,
+                    validated_pair=validated_pair,
                     configuration=self._configuration,
                 )
                 for fact in extraction.facts

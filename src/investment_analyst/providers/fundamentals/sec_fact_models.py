@@ -21,6 +21,8 @@ TRANSFORMATION_VERSION = "sec-aapl-companyfacts-normalizer-v1"
 DEI_TAXONOMY = "dei"
 DEI_SHARES_FIELD_NAME = "fundamental.shares_outstanding"
 DEI_SHARES_TRANSFORMATION_VERSION = "sec-companyfacts-dei-shares-v1"
+REVENUE_FIELD_NAME = "fundamental.revenue"
+REVENUE_ALIAS_TRANSFORMATION_VERSION = "sec-us-gaap-revenue-alias-v1"
 _ALLOWED_FORMS = frozenset({"10-K", "10-K/A", "10-Q", "10-Q/A", "20-F", "20-F/A", "40-F", "40-F/A"})
 
 
@@ -537,6 +539,30 @@ SEC_DEI_SHARES_FACT_DEFINITION = SecFactDefinition(
 )
 SEC_COMPLEMENTARY_FACT_DEFINITIONS = (SEC_DEI_SHARES_FACT_DEFINITION,)
 
+# Narrow closed extension for consolidated US GAAP revenue tags when the native
+# ASC 606 tag is absent in a filing context. Declared order defines preference
+# when an issuer reports identical consolidated totals across multiple aliases.
+SEC_US_GAAP_REVENUE_ALIAS_DEFINITIONS = (
+    SecFactDefinition(
+        field_name=REVENUE_FIELD_NAME,
+        taxonomy=SecAccountingStandard.US_GAAP.value,
+        tag="Revenues",
+        unit="USD",
+        period_type=SecFactPeriodType.DURATION,
+    ),
+    SecFactDefinition(
+        field_name=REVENUE_FIELD_NAME,
+        taxonomy=SecAccountingStandard.US_GAAP.value,
+        tag="SalesRevenueNet",
+        unit="USD",
+        period_type=SecFactPeriodType.DURATION,
+    ),
+)
+_REVENUE_ALIAS_DEFINITION_BY_TAG = {
+    item.tag: item for item in SEC_US_GAAP_REVENUE_ALIAS_DEFINITIONS
+}
+SEC_US_GAAP_REVENUE_ALIAS_TAGS = frozenset(_REVENUE_ALIAS_DEFINITION_BY_TAG)
+
 _DEFINITIONS_BY_TAXONOMY = {
     SecAccountingStandard.US_GAAP.value: SEC_NORMALIZED_FACT_DEFINITIONS,
     SecAccountingStandard.IFRS.value: SEC_IFRS_NORMALIZED_FACT_DEFINITIONS,
@@ -549,6 +575,38 @@ _DEFINITION_BY_TAXONOMY_FIELD = {
 _DEFINITION_BY_TAXONOMY_FIELD.update(
     {(item.taxonomy, item.field_name): item for item in SEC_COMPLEMENTARY_FACT_DEFINITIONS}
 )
+
+
+def is_us_gaap_revenue_alias_tag(
+    *,
+    taxonomy: str,
+    field_name: str,
+    tag: str,
+) -> bool:
+    """Return whether `(taxonomy, field_name, tag)` is an explicit US GAAP revenue alias."""
+    return (
+        taxonomy == SecAccountingStandard.US_GAAP.value
+        and field_name == REVENUE_FIELD_NAME
+        and tag in _REVENUE_ALIAS_DEFINITION_BY_TAG
+    )
+
+
+def _lookup_sec_fact_definition(
+    field_name: str,
+    *,
+    taxonomy: str,
+    tag: str | None = None,
+) -> SecFactDefinition | None:
+    definition = _DEFINITION_BY_TAXONOMY_FIELD.get((taxonomy, field_name))
+    if definition is None:
+        return None
+    if tag is not None and is_us_gaap_revenue_alias_tag(
+        taxonomy=taxonomy,
+        field_name=field_name,
+        tag=tag,
+    ):
+        return _REVENUE_ALIAS_DEFINITION_BY_TAG[tag]
+    return definition
 
 
 class SecFilingMetadata(ContractModel):
@@ -620,7 +678,11 @@ class SecFundamentalFact(ContractModel):
     @model_validator(mode="after")
     def validate_fact(self) -> "SecFundamentalFact":
         """Validate the selected concept and accounting period shape."""
-        definition = _DEFINITION_BY_TAXONOMY_FIELD.get((self.taxonomy, self.field_name))
+        definition = _lookup_sec_fact_definition(
+            self.field_name,
+            taxonomy=self.taxonomy,
+            tag=self.tag,
+        )
         if definition is None:
             raise ValueError("field_name and taxonomy are not a selected SEC concept")
         if self.taxonomy != definition.taxonomy or self.tag != definition.tag:
@@ -651,7 +713,11 @@ class SecFundamentalFact(ContractModel):
     @property
     def period_type(self) -> SecFactPeriodType:
         """Return the fixed period type for this selected concept."""
-        return _DEFINITION_BY_TAXONOMY_FIELD[(self.taxonomy, self.field_name)].period_type
+        return resolve_sec_fact_definition(
+            self.field_name,
+            taxonomy=self.taxonomy,
+            tag=self.tag,
+        ).period_type
 
     def to_json_dict(self) -> dict[str, object]:
         """Return an explicit JSON-compatible representation."""
@@ -684,6 +750,19 @@ def sec_fact_definitions(taxonomy: str) -> tuple[SecFactDefinition, ...]:
         return _DEFINITIONS_BY_TAXONOMY[taxonomy]
     except KeyError as error:
         raise ValueError(f"unsupported SEC accounting taxonomy: {taxonomy}") from error
+
+
+def resolve_sec_fact_definition(
+    field_name: str,
+    *,
+    taxonomy: str = SecAccountingStandard.US_GAAP.value,
+    tag: str | None = None,
+) -> SecFactDefinition:
+    """Return a native, complementary, or US GAAP revenue alias definition."""
+    definition = _lookup_sec_fact_definition(field_name, taxonomy=taxonomy, tag=tag)
+    if definition is None:
+        raise ValueError(f"unsupported SEC fact field for {taxonomy}: {field_name}")
+    return definition
 
 
 def get_sec_fact_definition(

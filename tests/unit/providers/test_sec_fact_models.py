@@ -12,6 +12,8 @@ from investment_analyst.providers.fundamentals.sec_fact_models import (
     ASSET_ID,
     DEI_SHARES_FIELD_NAME,
     DEI_TAXONOMY,
+    REVENUE_ALIAS_TRANSFORMATION_VERSION,
+    REVENUE_FIELD_NAME,
     SEC_COMPLEMENTARY_FACT_DEFINITIONS,
     SEC_DEI_SHARES_FACT_DEFINITION,
     SEC_FACT_DEFINITIONS,
@@ -19,10 +21,14 @@ from investment_analyst.providers.fundamentals.sec_fact_models import (
     SEC_IFRS_NORMALIZED_FACT_DEFINITIONS,
     SEC_NORMALIZED_FACT_DEFINITIONS,
     SEC_RESEARCH_FACT_DEFINITIONS,
+    SEC_US_GAAP_REVENUE_ALIAS_DEFINITIONS,
+    SEC_US_GAAP_REVENUE_ALIAS_TAGS,
     SecFactPeriodType,
     SecFilingMetadata,
     SecFundamentalFact,
     get_sec_fact_definition,
+    is_us_gaap_revenue_alias_tag,
+    resolve_sec_fact_definition,
     sec_fact_definitions,
 )
 
@@ -318,3 +324,69 @@ def test_dei_share_fact_rejects_scope_violations(
 ) -> None:
     with pytest.raises(ValidationError, match=message):
         _dei_fact(**overrides)
+
+
+def test_us_gaap_revenue_alias_definitions_are_closed_and_preserve_native_core() -> None:
+    assert REVENUE_ALIAS_TRANSFORMATION_VERSION == "sec-us-gaap-revenue-alias-v1"
+    assert [
+        (item.field_name, item.taxonomy, item.tag, item.unit, item.period_type)
+        for item in SEC_US_GAAP_REVENUE_ALIAS_DEFINITIONS
+    ] == [
+        (REVENUE_FIELD_NAME, "us-gaap", "Revenues", "USD", SecFactPeriodType.DURATION),
+        (REVENUE_FIELD_NAME, "us-gaap", "SalesRevenueNet", "USD", SecFactPeriodType.DURATION),
+    ]
+    assert frozenset({"Revenues", "SalesRevenueNet"}) == SEC_US_GAAP_REVENUE_ALIAS_TAGS
+    assert get_sec_fact_definition(REVENUE_FIELD_NAME, taxonomy="us-gaap").tag == (
+        "RevenueFromContractWithCustomerExcludingAssessedTax"
+    )
+    resolved_revenues = resolve_sec_fact_definition(
+        REVENUE_FIELD_NAME, taxonomy="us-gaap", tag="Revenues"
+    )
+    assert resolved_revenues.tag == "Revenues"
+    assert (
+        resolve_sec_fact_definition(
+            REVENUE_FIELD_NAME, taxonomy="us-gaap", tag="SalesRevenueNet"
+        ).tag
+        == "SalesRevenueNet"
+    )
+    assert is_us_gaap_revenue_alias_tag(
+        taxonomy="us-gaap",
+        field_name=REVENUE_FIELD_NAME,
+        tag="Revenues",
+    )
+    assert not is_us_gaap_revenue_alias_tag(
+        taxonomy="ifrs-full",
+        field_name=REVENUE_FIELD_NAME,
+        tag="Revenues",
+    )
+    assert not is_us_gaap_revenue_alias_tag(
+        taxonomy="us-gaap",
+        field_name="fundamental.net_income",
+        tag="Revenues",
+    )
+
+
+@pytest.mark.parametrize("alias_tag", ["Revenues", "SalesRevenueNet"])
+def test_us_gaap_revenue_alias_fact_validates_duration_usd_shape(alias_tag: str) -> None:
+    fact = _fact(tag=alias_tag)
+    assert fact.field_name == REVENUE_FIELD_NAME
+    assert fact.tag == alias_tag
+    assert fact.period_type is SecFactPeriodType.DURATION
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"field_name": "fundamental.net_income", "tag": "Revenues"}, "taxonomy and tag"),
+        ({"taxonomy": "ifrs-full", "tag": "Revenues"}, "taxonomy and tag"),
+        ({"tag": "TotalRevenues"}, "taxonomy and tag"),
+        ({"tag": "Revenues", "unit": "EUR"}, "unit"),
+        ({"tag": "Revenues", "period_start": None}, "duration facts require period_start"),
+    ],
+)
+def test_us_gaap_revenue_alias_fact_rejects_out_of_contract_inputs(
+    overrides: dict[str, object],
+    message: str,
+) -> None:
+    with pytest.raises(ValidationError, match=message):
+        _fact(**overrides)

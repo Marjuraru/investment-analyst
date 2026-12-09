@@ -8,6 +8,7 @@ from uuid import uuid4
 
 import pytest
 
+import investment_analyst.providers.fundamentals.sec_companyfacts_normalizer as normalizer_module
 from investment_analyst.core.models import AssetClass, DataFrequency, RawRecord, SourceReference
 from investment_analyst.providers.asset_config import (
     SecAccountingStandard,
@@ -18,19 +19,25 @@ from investment_analyst.providers.fundamentals.sec_companyfacts_normalizer impor
     IFRS_TRANSFORMATION_VERSION,
     ConflictingSecFactError,
     MalformedSecCompanyFactsError,
+    SecCompanyFactsNormalizationError,
     SecCompanyFactsNormalizer,
     sec_fact_to_observation,
+    sec_fact_to_observation_from_pair,
+    sec_transformation_version,
+    validate_sec_snapshot_pair,
 )
 from investment_analyst.providers.fundamentals.sec_fact_models import (
     ASSET_ID,
     COMPANYFACTS_SCHEMA_VERSION,
     COMPANYFACTS_SOURCE_ID,
     DEI_SHARES_TRANSFORMATION_VERSION,
+    REVENUE_ALIAS_TRANSFORMATION_VERSION,
     SEC_RESEARCH_FACT_DEFINITIONS,
     SUBMISSIONS_SCHEMA_VERSION,
     SUBMISSIONS_SOURCE_ID,
     SecFactPeriodType,
 )
+from investment_analyst.providers.fundamentals.sec_filing_index import SecFilingIndex
 from investment_analyst.providers.fundamentals.sec_query_models import (
     allowed_sec_fundamental_fields,
 )
@@ -937,3 +944,453 @@ def test_observation_uuid_is_snapshot_and_clock_independent_but_value_sensitive(
         normalized_at=NORMALIZED_AT,
     )
     assert original.observation_id != revised.observation_id
+
+
+def test_sec_revenue_context_coverage(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Two annual filings and two quarterly filings across one generic US GAAP issuer.
+    accn_native_only = "0000002488-25-000001"
+    accn_revenues_only = "0000002488-24-000001"
+    accn_sales_only = "0000002488-25-000002"
+    accn_both_aliases_equal = "0000002488-24-000002"
+    accn_native_and_diff_alias = "0000002488-25-000003"
+    amd_config = SecAssetConfiguration(
+        asset_id="equity:us:amd",
+        cik="0000002488",
+        ticker="AMD",
+        submissions_source_id="sec-edgar:amd:submissions",
+        companyfacts_source_id="sec-edgar:amd:companyfacts",
+        name="Advanced Micro Devices, Inc.",
+        asset_class=AssetClass.EQUITY,
+        quote_currency="USD",
+        exchange="NASDAQ",
+    )
+    submissions_doc = {
+        "cik": amd_config.cik,
+        "name": amd_config.name,
+        "tickers": ["AMD"],
+        "exchanges": ["NASDAQ"],
+        "filings": {
+            "recent": {
+                "accessionNumber": [
+                    accn_native_only,
+                    accn_revenues_only,
+                    accn_sales_only,
+                    accn_both_aliases_equal,
+                    accn_native_and_diff_alias,
+                ],
+                "filingDate": [
+                    "2026-01-30",
+                    "2025-01-30",
+                    "2025-11-01",
+                    "2025-04-30",
+                    "2026-04-30",
+                ],
+                "reportDate": [
+                    "2025-12-31",
+                    "2024-12-31",
+                    "2025-09-30",
+                    "2025-03-31",
+                    "2026-03-31",
+                ],
+                "acceptanceDateTime": [
+                    "2026-01-30T21:00:00Z",
+                    "2025-01-30T21:00:00Z",
+                    "2025-11-01T21:00:00Z",
+                    "2025-04-30T21:00:00Z",
+                    "2026-04-30T21:00:00Z",
+                ],
+                "form": ["10-K", "10-K", "10-Q", "10-Q", "10-Q"],
+                "primaryDocument": [f"amd-{i}.htm" for i in range(5)],
+            },
+            "files": [],
+        },
+    }
+
+    def fact(
+        *,
+        accn: str,
+        start: str,
+        end: str,
+        form: str,
+        fp: str,
+        fy: str,
+        filed: str,
+        val: str,
+    ) -> dict[str, object]:
+        return {
+            "accn": accn,
+            "start": start,
+            "end": end,
+            "form": form,
+            "fp": fp,
+            "fy": fy,
+            "filed": filed,
+            "val": val,
+        }
+
+    submissions = _record(
+        source_id=amd_config.submissions_source_id,
+        schema_version=SUBMISSIONS_SCHEMA_VERSION,
+        document_type="submissions",
+        document=submissions_doc,
+        asset_id=amd_config.asset_id,
+        cik=amd_config.cik,
+        entity_name=amd_config.name,
+    )
+    companyfacts_doc = {
+        "cik": amd_config.cik,
+        "entityName": amd_config.name,
+        "facts": {
+            "us-gaap": {
+                "RevenueFromContractWithCustomerExcludingAssessedTax": {
+                    "units": {
+                        "USD": [
+                            fact(
+                                accn=accn_native_only,
+                                start="2025-01-01",
+                                end="2025-12-31",
+                                form="10-K",
+                                fp="FY",
+                                fy="2025",
+                                filed="2026-01-30",
+                                val="1000",
+                            ),
+                            fact(
+                                accn=accn_native_and_diff_alias,
+                                start="2026-01-01",
+                                end="2026-03-31",
+                                form="10-Q",
+                                fp="Q1",
+                                fy="2026",
+                                filed="2026-04-30",
+                                val="300",
+                            ),
+                        ]
+                    }
+                },
+                "Revenues": {
+                    "units": {
+                        "USD": [
+                            # Equal to native -> skipped as revenue_alias_matches_native
+                            fact(
+                                accn=accn_native_only,
+                                start="2025-01-01",
+                                end="2025-12-31",
+                                form="10-K",
+                                fp="FY",
+                                fy="2025",
+                                filed="2026-01-30",
+                                val="1000",
+                            ),
+                            # Native absent -> selected
+                            fact(
+                                accn=accn_revenues_only,
+                                start="2024-01-01",
+                                end="2024-12-31",
+                                form="10-K",
+                                fp="FY",
+                                fy="2024",
+                                filed="2025-01-30",
+                                val="850",
+                            ),
+                            # Native absent, both equal aliases -> Revenues preferred
+                            fact(
+                                accn=accn_both_aliases_equal,
+                                start="2025-01-01",
+                                end="2025-03-31",
+                                form="10-Q",
+                                fp="Q1",
+                                fy="2025",
+                                filed="2025-04-30",
+                                val="210",
+                            ),
+                            # Divergent from native (CVX pattern) -> native preserved, alias skipped
+                            fact(
+                                accn=accn_native_and_diff_alias,
+                                start="2026-01-01",
+                                end="2026-03-31",
+                                form="10-Q",
+                                fp="Q1",
+                                fy="2026",
+                                filed="2026-04-30",
+                                val="325",
+                            ),
+                            # Out-of-contract YTD (>110d Q1) and wrong currency ignored cleanly
+                            fact(
+                                accn=accn_native_and_diff_alias,
+                                start="2025-10-01",
+                                end="2026-03-31",
+                                form="10-Q",
+                                fp="Q1",
+                                fy="2026",
+                                filed="2026-04-30",
+                                val="999",
+                            ),
+                        ],
+                        "EUR": [
+                            fact(
+                                accn=accn_revenues_only,
+                                start="2024-01-01",
+                                end="2024-12-31",
+                                form="10-K",
+                                fp="FY",
+                                fy="2024",
+                                filed="2025-01-30",
+                                val="777",
+                            )
+                        ],
+                    }
+                },
+                "SalesRevenueNet": {
+                    "units": {
+                        "USD": [
+                            fact(
+                                accn=accn_sales_only,
+                                start="2025-07-01",
+                                end="2025-09-30",
+                                form="10-Q",
+                                fp="Q3",
+                                fy="2025",
+                                filed="2025-11-01",
+                                val="225",
+                            ),
+                            # Equal duplicate to Revenues -> Revenues kept, duplicate skipped
+                            fact(
+                                accn=accn_both_aliases_equal,
+                                start="2025-01-01",
+                                end="2025-03-31",
+                                form="10-Q",
+                                fp="Q1",
+                                fy="2025",
+                                filed="2025-04-30",
+                                val="210",
+                            ),
+                        ]
+                    }
+                },
+            }
+        },
+    }
+    companyfacts = _record(
+        source_id=amd_config.companyfacts_source_id,
+        schema_version=COMPANYFACTS_SCHEMA_VERSION,
+        document_type="company_facts",
+        document=companyfacts_doc,
+        asset_id=amd_config.asset_id,
+        cik=amd_config.cik,
+        entity_name=amd_config.name,
+    )
+
+    normalizer = SecCompanyFactsNormalizer(amd_config)
+    result = normalizer.extract(companyfacts, submissions, normalized_at=NORMALIZED_AT)
+
+    selected = {
+        fact_item.accession_number: (fact_item.tag, fact_item.value)
+        for fact_item in result.facts
+        if fact_item.field_name == "fundamental.revenue"
+    }
+    assert selected == {
+        accn_revenues_only: ("Revenues", Decimal("850")),
+        accn_both_aliases_equal: ("Revenues", Decimal("210")),
+        accn_sales_only: ("SalesRevenueNet", Decimal("225")),
+        accn_native_only: (
+            "RevenueFromContractWithCustomerExcludingAssessedTax",
+            Decimal("1000"),
+        ),
+        accn_native_and_diff_alias: (
+            "RevenueFromContractWithCustomerExcludingAssessedTax",
+            Decimal("300"),
+        ),
+    }
+    assert result.field_counts["fundamental.revenue"] == 5
+    assert result.skipped_counts["revenue_alias_matches_native"] == 1
+    assert result.skipped_counts["conflicting_native_revenue:Revenues"] == 1
+    assert result.skipped_counts["revenue_alias_equivalent_duplicate"] == 1
+    assert result.skipped_counts["non_discrete_quarter_duration"] == 1
+
+    # Alias observations use REVENUE_ALIAS_TRANSFORMATION_VERSION while native stays unchanged.
+    versions = {
+        fact_item.accession_number: sec_fact_to_observation(
+            fact_item,
+            companyfacts,
+            submissions,
+            normalized_at=NORMALIZED_AT,
+            configuration=amd_config,
+        )
+        for fact_item in result.facts
+    }
+    assert (
+        versions[accn_revenues_only].transformation_version == REVENUE_ALIAS_TRANSFORMATION_VERSION
+    )
+    assert versions[accn_sales_only].transformation_version == REVENUE_ALIAS_TRANSFORMATION_VERSION
+    sales_key = json.loads(versions[accn_sales_only].source.record_key or "{}")
+    assert sales_key["tag"] == "SalesRevenueNet"
+    assert versions[accn_native_only].transformation_version == sec_transformation_version(
+        amd_config
+    )
+
+    # Conflicting competing aliases without native fail fast.
+    conflict_doc = deepcopy(companyfacts_doc)
+    conflict_doc["facts"]["us-gaap"]["SalesRevenueNet"]["units"]["USD"].append(
+        fact(
+            accn=accn_revenues_only,
+            start="2024-01-01",
+            end="2024-12-31",
+            form="10-K",
+            fp="FY",
+            fy="2024",
+            filed="2025-01-30",
+            val="851",
+        )
+    )
+    conflict_cf = _record(
+        source_id=amd_config.companyfacts_source_id,
+        schema_version=COMPANYFACTS_SCHEMA_VERSION,
+        document_type="company_facts",
+        document=conflict_doc,
+        asset_id=amd_config.asset_id,
+        cik=amd_config.cik,
+        entity_name=amd_config.name,
+    )
+    with pytest.raises(ConflictingSecFactError, match="revenue alias context"):
+        normalizer.extract(conflict_cf, submissions, normalized_at=NORMALIZED_AT)
+
+    # IFRS issuers ignore us-gaap aliases even if us-gaap concepts appear alongside ifrs-full.
+    ifrs_config = SecAssetConfiguration(
+        asset_id="equity:us:tsm",
+        cik="0001046179",
+        ticker="TSM",
+        submissions_source_id="sec-edgar:tsm:submissions",
+        companyfacts_source_id="sec-edgar:tsm:companyfacts",
+        name="Taiwan Semiconductor",
+        asset_class=AssetClass.EQUITY,
+        quote_currency="USD",
+        exchange="NYSE",
+        accounting_standard=SecAccountingStandard.IFRS,
+    )
+    ifrs_sub = _record(
+        source_id=ifrs_config.submissions_source_id,
+        schema_version=SUBMISSIONS_SCHEMA_VERSION,
+        document_type="submissions",
+        document={
+            "cik": ifrs_config.cik,
+            "name": ifrs_config.name,
+            "tickers": ["TSM"],
+            "exchanges": ["NYSE"],
+            "filings": {
+                "recent": {
+                    "accessionNumber": ["0001046179-26-000001"],
+                    "filingDate": ["2026-02-20"],
+                    "reportDate": ["2025-12-31"],
+                    "acceptanceDateTime": ["2026-02-20T21:00:00Z"],
+                    "form": ["20-F"],
+                    "primaryDocument": ["tsm-20f.htm"],
+                },
+                "files": [],
+            },
+        },
+        asset_id=ifrs_config.asset_id,
+        cik=ifrs_config.cik,
+        entity_name=ifrs_config.name,
+    )
+    ifrs_cf = _record(
+        source_id=ifrs_config.companyfacts_source_id,
+        schema_version=COMPANYFACTS_SCHEMA_VERSION,
+        document_type="company_facts",
+        document={
+            "cik": ifrs_config.cik,
+            "entityName": ifrs_config.name,
+            "facts": {
+                "ifrs-full": {},
+                "us-gaap": {
+                    "Revenues": {
+                        "units": {
+                            "USD": [
+                                fact(
+                                    accn="0001046179-26-000001",
+                                    start="2025-01-01",
+                                    end="2025-12-31",
+                                    form="20-F",
+                                    fp="FY",
+                                    fy="2025",
+                                    filed="2026-02-20",
+                                    val="999",
+                                )
+                            ]
+                        }
+                    }
+                },
+            },
+        },
+        asset_id=ifrs_config.asset_id,
+        cik=ifrs_config.cik,
+        entity_name=ifrs_config.name,
+    )
+    ifrs_result = SecCompanyFactsNormalizer(ifrs_config).extract(
+        ifrs_cf, ifrs_sub, normalized_at=NORMALIZED_AT
+    )
+    assert ifrs_result.facts == ()
+
+
+def test_sec_validation_cost_and_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    companyfacts = _company()
+    submissions = _submissions()
+    normalizer = SecCompanyFactsNormalizer()
+
+    counts = {"cf_validate": 0, "index_build": 0}
+    orig_cf_validate = normalizer_module._validate_companyfacts_record
+    orig_index_build = SecFilingIndex.from_raw_record
+
+    def counted_cf_validate(*args: object, **kwargs: object) -> object:
+        counts["cf_validate"] += 1
+        return orig_cf_validate(*args, **kwargs)  # type: ignore[arg-type]
+
+    def counted_index_build(*args: object, **kwargs: object) -> SecFilingIndex:
+        counts["index_build"] += 1
+        return orig_index_build(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(normalizer_module, "_validate_companyfacts_record", counted_cf_validate)
+    monkeypatch.setattr(SecFilingIndex, "from_raw_record", counted_index_build)
+
+    pair = validate_sec_snapshot_pair(companyfacts, submissions)
+    extraction = normalizer.extract_from_validated_pair(
+        companyfacts,
+        submissions,
+        normalized_at=NORMALIZED_AT,
+        validated_pair=pair,
+    )
+    assert len(extraction.facts) == 10
+    observations_from_pair = [
+        sec_fact_to_observation_from_pair(
+            item,
+            companyfacts,
+            submissions,
+            normalized_at=NORMALIZED_AT,
+            validated_pair=pair,
+        )
+        for item in extraction.facts
+    ]
+    assert counts == {"cf_validate": 1, "index_build": 1}
+
+    # Exact parity against standalone API, which validates once per standalone call.
+    observations_standalone = [
+        sec_fact_to_observation(
+            item,
+            companyfacts,
+            submissions,
+            normalized_at=NORMALIZED_AT,
+        )
+        for item in extraction.facts
+    ]
+    assert observations_from_pair == observations_standalone
+    assert counts == {"cf_validate": 1 + 10, "index_build": 1 + 10}
+
+    # Mismatched pair metadata fails closed.
+    other_cf = _company()
+    with pytest.raises(SecCompanyFactsNormalizationError, match="Company Facts RawRecord"):
+        normalizer.extract_from_validated_pair(
+            other_cf,
+            submissions,
+            normalized_at=NORMALIZED_AT,
+            validated_pair=pair,
+        )

@@ -5,7 +5,11 @@ from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from uuid import uuid4
 
+import pytest
+
+import investment_analyst.providers.fundamentals.sec_companyfacts_normalizer as normalizer_module
 from investment_analyst.core.models import (
     AssetClass,
     DataFrequency,
@@ -16,15 +20,20 @@ from investment_analyst.core.models import (
 from investment_analyst.core.models.source import SourceReference
 from investment_analyst.providers.asset_config import SecAssetConfiguration
 from investment_analyst.providers.fundamentals.sec_companyfacts_normalizer import (
+    GENERIC_TRANSFORMATION_VERSION,
     SecCompanyFactsNormalizer,
 )
 from investment_analyst.providers.fundamentals.sec_edgar import SecEdgarClient, SecEdgarIdentity
 from investment_analyst.providers.fundamentals.sec_fact_models import (
     DEI_SHARES_TRANSFORMATION_VERSION,
+    REVENUE_ALIAS_TRANSFORMATION_VERSION,
 )
+from investment_analyst.providers.fundamentals.sec_filing_index import SecFilingIndex
 from investment_analyst.providers.fundamentals.sec_observation_pipeline import (
     SecAaplObservationPipeline,
     SecIssuerObservationPipeline,
+    SecObservationTraceabilityError,
+    _validate_candidate,
 )
 from investment_analyst.providers.fundamentals.sec_raw_records import (
     aapl_sec_configuration,
@@ -398,3 +407,229 @@ def test_pipeline_persists_dei_annual_shares_when_native_is_absent(tmp_path: Pat
         assert replay.observations_created == 0
         assert replay.observations_reused == 15
         assert reopened_storage.observations.get(observation.observation_id) == observation
+
+
+def test_sec_revenue_context_coverage_in_pipeline_and_validation_cost(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    amd = SecAssetConfiguration(
+        asset_id="equity:us:amd",
+        cik="0000002488",
+        ticker="AMD",
+        submissions_source_id="sec-edgar:amd:submissions",
+        companyfacts_source_id="sec-edgar:amd:companyfacts",
+        name="Advanced Micro Devices, Inc.",
+        asset_class=AssetClass.EQUITY,
+        quote_currency="USD",
+        exchange="NASDAQ",
+    )
+    annual_accn = "0000002488-26-000001"
+    quarterly_accn = "0000002488-26-000002"
+    submissions_doc = {
+        "cik": amd.cik,
+        "name": amd.name,
+        "tickers": ["AMD"],
+        "exchanges": ["NASDAQ"],
+        "filings": {
+            "recent": {
+                "accessionNumber": [annual_accn, quarterly_accn],
+                "filingDate": ["2026-01-30", "2026-04-30"],
+                "reportDate": ["2025-12-31", "2026-03-31"],
+                "acceptanceDateTime": [
+                    "2026-01-30T21:00:00Z",
+                    "2026-04-30T21:00:00Z",
+                ],
+                "form": ["10-K", "10-Q"],
+                "primaryDocument": ["amd-10k.htm", "amd-10q.htm"],
+            },
+            "files": [],
+        },
+    }
+    companyfacts_doc = {
+        "cik": amd.cik,
+        "entityName": amd.name,
+        "facts": {
+            "us-gaap": {
+                "RevenueFromContractWithCustomerExcludingAssessedTax": {
+                    "units": {
+                        "USD": [
+                            {
+                                "start": "2026-01-01",
+                                "end": "2026-03-31",
+                                "val": "260.50",
+                                "accn": quarterly_accn,
+                                "fy": "2026",
+                                "fp": "Q1",
+                                "form": "10-Q",
+                                "filed": "2026-04-30",
+                            }
+                        ]
+                    }
+                },
+                "Revenues": {
+                    "units": {
+                        "USD": [
+                            {
+                                "start": "2025-01-01",
+                                "end": "2025-12-31",
+                                "val": "1000.25",
+                                "accn": annual_accn,
+                                "fy": "2025",
+                                "fp": "FY",
+                                "form": "10-K",
+                                "filed": "2026-01-30",
+                            },
+                            # Divergent alias on quarterly context where native exists -> skipped.
+                            {
+                                "start": "2026-01-01",
+                                "end": "2026-03-31",
+                                "val": "275.00",
+                                "accn": quarterly_accn,
+                                "fy": "2026",
+                                "fp": "Q1",
+                                "form": "10-Q",
+                                "filed": "2026-04-30",
+                            },
+                        ]
+                    }
+                },
+                "NetIncomeLoss": {
+                    "units": {
+                        "USD": [
+                            {
+                                "start": "2025-01-01",
+                                "end": "2025-12-31",
+                                "val": "200.10",
+                                "accn": annual_accn,
+                                "fy": "2025",
+                                "fp": "FY",
+                                "form": "10-K",
+                                "filed": "2026-01-30",
+                            }
+                        ]
+                    }
+                },
+            }
+        },
+    }
+
+    with LocalStorage(StoragePaths.from_root(tmp_path / "run_one")) as storage:
+        storage.assets.upsert(create_sec_asset(amd))
+        for source in get_sec_source_definitions(amd):
+            storage.sources.upsert(source)
+        # Seed 10x foreign raw records to prove zero foreign raw hydrations during run.
+        foreign = SecAssetConfiguration(
+            asset_id="equity:us:nvda",
+            cik="0001045810",
+            ticker="NVDA",
+            submissions_source_id="sec-edgar:nvda:submissions",
+            companyfacts_source_id="sec-edgar:nvda:companyfacts",
+            name="NVIDIA Corp",
+            asset_class=AssetClass.EQUITY,
+            quote_currency="USD",
+            exchange="NASDAQ",
+        )
+        storage.assets.upsert(create_sec_asset(foreign))
+        for source in get_sec_source_definitions(foreign):
+            storage.sources.upsert(source)
+        for index in range(10):
+            ts = FIRST_RETRIEVAL + timedelta(seconds=index)
+            storage.raw_records.save(
+                RawRecord(
+                    record_id=uuid4(),
+                    asset_id=foreign.asset_id,
+                    source=SourceReference(
+                        source_id=foreign.companyfacts_source_id,
+                        retrieved_at=ts,
+                        raw_uri="https://data.sec.gov/foreign.json",
+                        checksum_sha256="f" * 64,
+                    ),
+                    event_time=ts,
+                    available_at=ts,
+                    received_at=ts,
+                    payload={"document_type": "company_facts"},
+                    schema_version="sec-edgar-companyfacts-snapshot-v1",
+                )
+            )
+        client = SecEdgarClient(
+            FixtureTransport(
+                json.dumps(submissions_doc).encode(),
+                json.dumps(companyfacts_doc).encode(),
+            ),
+            SecEdgarIdentity("Investment Analyst integration@example.com"),
+            cik=amd.cik,
+            ticker=amd.ticker,
+            sleep=lambda _: None,
+            clock=lambda: FIRST_RETRIEVAL,
+        )
+        for document in client.fetch_issuer_documents().documents:
+            storage.raw_records.save(sec_document_to_raw_record(document, amd))
+
+        calls = {"cf_validate": 0, "index_build": 0}
+        orig_cf_validate = normalizer_module._validate_companyfacts_record
+        orig_index_build = SecFilingIndex.from_raw_record
+
+        def counted_cf(*args: object, **kwargs: object) -> object:
+            calls["cf_validate"] += 1
+            return orig_cf_validate(*args, **kwargs)  # type: ignore[arg-type]
+
+        def counted_idx(*args: object, **kwargs: object) -> SecFilingIndex:
+            calls["index_build"] += 1
+            return orig_index_build(*args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(normalizer_module, "_validate_companyfacts_record", counted_cf)
+        monkeypatch.setattr(SecFilingIndex, "from_raw_record", counted_idx)
+
+        pipeline = SecIssuerObservationPipeline(
+            storage,
+            SecCompanyFactsNormalizer(amd),
+            configuration=amd,
+            clock=lambda: NORMALIZED_AT,
+        )
+        first = pipeline.run()
+        assert calls == {"cf_validate": 1, "index_build": 1}
+        assert first.observations_created == 3
+        assert first.skipped_counts["conflicting_native_revenue:Revenues"] == 1
+
+        revenues = storage.observations.list(
+            asset_id=amd.asset_id,
+            field_names={"fundamental.revenue"},
+        )
+        by_freq = {item.frequency: item for item in revenues}
+        assert by_freq[DataFrequency.ANNUAL].value == Decimal("1000.25")
+        assert (
+            by_freq[DataFrequency.ANNUAL].transformation_version
+            == REVENUE_ALIAS_TRANSFORMATION_VERSION
+        )
+        assert (
+            json.loads(by_freq[DataFrequency.ANNUAL].source.record_key or "{}")["tag"] == "Revenues"
+        )
+        assert by_freq[DataFrequency.QUARTERLY].value == Decimal("260.50")
+        assert (
+            by_freq[DataFrequency.QUARTERLY].transformation_version
+            == GENERIC_TRANSFORMATION_VERSION
+        )
+
+        # Replay on same cut hits idempotence with single validation.
+        calls.update({"cf_validate": 0, "index_build": 0})
+        replay = pipeline.run()
+        assert replay.observations_created == 0
+        assert replay.observations_reused == 3
+        assert calls == {"cf_validate": 1, "index_build": 1}
+
+        # Invalid alias metadata fails _validate_candidate fail-closed.
+        income_obs = storage.observations.list(
+            asset_id=amd.asset_id,
+            field_names={"fundamental.net_income"},
+        )[0]
+        bad_income = income_obs.model_copy(
+            update={"transformation_version": REVENUE_ALIAS_TRANSFORMATION_VERSION}
+        )
+        with pytest.raises(SecObservationTraceabilityError, match="transformation version"):
+            _validate_candidate(
+                bad_income,
+                NORMALIZED_AT,
+                configuration=amd,
+                transformation_version=GENERIC_TRANSFORMATION_VERSION,
+            )

@@ -26,11 +26,16 @@ from investment_analyst.providers.fundamentals.sec_fact_models import (
     DEI_SHARES_FIELD_NAME,
     DEI_SHARES_TRANSFORMATION_VERSION,
     DEI_TAXONOMY,
+    REVENUE_ALIAS_TRANSFORMATION_VERSION,
+    REVENUE_FIELD_NAME,
     SEC_COMPLEMENTARY_FACT_DEFINITIONS,
+    SEC_US_GAAP_REVENUE_ALIAS_DEFINITIONS,
     TRANSFORMATION_VERSION,
     SecFactDefinition,
     SecFactPeriodType,
+    SecFilingMetadata,
     SecFundamentalFact,
+    is_us_gaap_revenue_alias_tag,
     sec_fact_definitions,
 )
 from investment_analyst.providers.fundamentals.sec_filing_index import SecFilingIndex
@@ -108,6 +113,44 @@ class SecFactExtractionResult:
         }
 
 
+@dataclass(frozen=True, slots=True)
+class SecValidatedSnapshotPair:
+    """Validated Company Facts + Submissions envelope and accession lookup for one cut."""
+
+    configuration: SecAssetConfiguration
+    companyfacts_record_id: UUID
+    submissions_record_id: UUID
+    document: Mapping[str, object]
+    facts_mapping: Mapping[str, object]
+    filing_index: SecFilingIndex
+    filings_by_accession: Mapping[str, SecFilingMetadata]
+
+
+def validate_sec_snapshot_pair(
+    companyfacts_record: RawRecord,
+    submissions_record: RawRecord,
+    *,
+    configuration: SecAssetConfiguration | None = None,
+) -> SecValidatedSnapshotPair:
+    """Validate one Company Facts and Submissions RawRecord pair once for reuse."""
+    resolved = configuration or aapl_sec_configuration()
+    document = _validate_companyfacts_record(companyfacts_record, resolved)
+    facts_mapping = _require_mapping(document.get("facts"), "document.facts")
+    filing_index = SecFilingIndex.from_raw_record(submissions_record, resolved)
+    filings_by_accession = MappingProxyType(
+        {metadata.accession_number: metadata for metadata in filing_index.all()}
+    )
+    return SecValidatedSnapshotPair(
+        configuration=resolved,
+        companyfacts_record_id=companyfacts_record.record_id,
+        submissions_record_id=submissions_record.record_id,
+        document=document,
+        facts_mapping=facts_mapping,
+        filing_index=filing_index,
+        filings_by_accession=filings_by_accession,
+    )
+
+
 class SecCompanyFactsNormalizer:
     """Extract selected corporate facts under one catalog-declared taxonomy."""
 
@@ -125,6 +168,18 @@ class SecCompanyFactsNormalizer:
         """Return the exact algorithm identity used for generated observations."""
         return self._transformation_version
 
+    def validate_snapshot_pair(
+        self,
+        companyfacts_record: RawRecord,
+        submissions_record: RawRecord,
+    ) -> SecValidatedSnapshotPair:
+        """Validate one `(companyfacts_record, submissions_record)` pair for reuse."""
+        return validate_sec_snapshot_pair(
+            companyfacts_record,
+            submissions_record,
+            configuration=self._configuration,
+        )
+
     def extract(
         self,
         companyfacts_record: RawRecord,
@@ -134,15 +189,33 @@ class SecCompanyFactsNormalizer:
     ) -> SecFactExtractionResult:
         """Select annual and discrete quarterly facts point-in-time."""
         normalized_at = _utc_datetime(normalized_at, "normalized_at")
-        document = _validate_companyfacts_record(companyfacts_record, self._configuration)
-        filing_index = SecFilingIndex.from_raw_record(
+        validated_pair = self.validate_snapshot_pair(companyfacts_record, submissions_record)
+        return self.extract_from_validated_pair(
+            companyfacts_record,
             submissions_record,
-            self._configuration,
+            normalized_at=normalized_at,
+            validated_pair=validated_pair,
+        )
+
+    def extract_from_validated_pair(
+        self,
+        companyfacts_record: RawRecord,
+        submissions_record: RawRecord,
+        *,
+        normalized_at: datetime,
+        validated_pair: SecValidatedSnapshotPair,
+    ) -> SecFactExtractionResult:
+        """Select annual and discrete quarterly facts using a pre-validated snapshot pair."""
+        normalized_at = _utc_datetime(normalized_at, "normalized_at")
+        _assert_validated_pair(
+            validated_pair,
+            companyfacts_record=companyfacts_record,
+            submissions_record=submissions_record,
+            configuration=self._configuration,
         )
         taxonomy = self._configuration.accounting_standard.value
-        facts_mapping = _require_mapping(document.get("facts"), "document.facts")
         taxonomy_facts = _require_mapping(
-            facts_mapping.get(taxonomy),
+            validated_pair.facts_mapping.get(taxonomy),
             f"document.facts.{taxonomy}",
         )
         definitions = sec_fact_definitions(taxonomy)
@@ -152,120 +225,44 @@ class SecCompanyFactsNormalizer:
         by_context: dict[tuple[object, ...], SecFundamentalFact] = {}
 
         for definition in definitions:
-            concept = taxonomy_facts.get(definition.tag)
-            if concept is None:
-                skipped[f"missing_concept:{definition.field_name}"] += 1
-                continue
-            concept_mapping = _require_mapping(
-                concept,
-                f"document.facts.{taxonomy}.{definition.tag}",
+            delta_examined, tag_facts = _extract_definition_facts(
+                taxonomy_facts,
+                definition=definition,
+                missing_concept_key=f"missing_concept:{definition.field_name}",
+                missing_unit_key=f"missing_expected_unit:{definition.field_name}",
+                filings_by_accession=validated_pair.filings_by_accession,
+                companyfacts_record=companyfacts_record,
+                submissions_record=submissions_record,
+                configuration=self._configuration,
+                normalized_at=normalized_at,
+                skipped=skipped,
             )
-            units = _require_mapping(
-                concept_mapping.get("units"),
-                f"document.facts.{taxonomy}.{definition.tag}.units",
-            )
-            unit_facts = units.get(definition.unit)
-            if unit_facts is None:
-                skipped[f"missing_expected_unit:{definition.field_name}"] += 1
-                continue
-            if not isinstance(unit_facts, list):
-                raise MalformedSecCompanyFactsError(
-                    f"{definition.unit} facts for {definition.tag} must be a list"
-                )
-            for position, raw_fact in enumerate(unit_facts):
-                examined += 1
-                candidate, reason = _parse_candidate(
-                    definition,
-                    raw_fact,
-                    filing_index,
-                    companyfacts_record,
-                    submissions_record,
-                    self._configuration,
-                    normalized_at=normalized_at,
-                    position=position,
-                )
-                if candidate is None:
-                    skipped[reason] += 1
-                    continue
-                context = _fact_context(candidate)
-                existing = by_context.get(context)
-                if existing is None:
-                    by_context[context] = candidate
-                elif existing.value != candidate.value:
-                    raise ConflictingSecFactError(
-                        "contradictory values for SEC fact context "
-                        f"{candidate.field_name} {candidate.accession_number}"
-                    )
-                else:
-                    skipped["duplicate_identical"] += 1
+            examined += delta_examined
+            for candidate in tag_facts:
+                by_context[_fact_context(candidate)] = candidate
 
-        native_shares_by_context = {
-            _complementary_context(fact): fact
-            for fact in by_context.values()
-            if fact.field_name == DEI_SHARES_FIELD_NAME
-        }
-        for definition in SEC_COMPLEMENTARY_FACT_DEFINITIONS:
-            complementary_raw = facts_mapping.get(definition.taxonomy)
-            if complementary_raw is None:
-                skipped[f"missing_complementary_concept:{definition.field_name}"] += 1
-                continue
-            complementary_facts = _require_mapping(
-                complementary_raw,
-                f"document.facts.{definition.taxonomy}",
+        if taxonomy == SecAccountingStandard.US_GAAP.value:
+            examined += _extract_us_gaap_revenue_aliases(
+                taxonomy_facts=taxonomy_facts,
+                validated_pair=validated_pair,
+                companyfacts_record=companyfacts_record,
+                submissions_record=submissions_record,
+                configuration=self._configuration,
+                normalized_at=normalized_at,
+                skipped=skipped,
+                by_context=by_context,
             )
-            concept = complementary_facts.get(definition.tag)
-            if concept is None:
-                skipped[f"missing_complementary_concept:{definition.field_name}"] += 1
-                continue
-            concept_mapping = _require_mapping(
-                concept,
-                f"document.facts.{definition.taxonomy}.{definition.tag}",
-            )
-            units = _require_mapping(
-                concept_mapping.get("units"),
-                f"document.facts.{definition.taxonomy}.{definition.tag}.units",
-            )
-            unit_facts = units.get(definition.unit)
-            if unit_facts is None:
-                skipped[f"missing_expected_unit:{definition.field_name}"] += 1
-                continue
-            if not isinstance(unit_facts, list):
-                raise MalformedSecCompanyFactsError(
-                    f"{definition.unit} facts for {definition.tag} must be a list"
-                )
-            for position, raw_fact in enumerate(unit_facts):
-                examined += 1
-                candidate, reason = _parse_candidate(
-                    definition,
-                    raw_fact,
-                    filing_index,
-                    companyfacts_record,
-                    submissions_record,
-                    self._configuration,
-                    normalized_at=normalized_at,
-                    position=position,
-                )
-                if candidate is None:
-                    skipped[reason] += 1
-                    continue
-                context = _fact_context(candidate)
-                existing = by_context.get(context)
-                if existing is not None:
-                    if existing.value != candidate.value:
-                        raise ConflictingSecFactError(
-                            "contradictory values for SEC fact context "
-                            f"{candidate.field_name} {candidate.accession_number}"
-                        )
-                    skipped["duplicate_identical"] += 1
-                    continue
-                native = native_shares_by_context.get(_complementary_context(candidate))
-                if native is not None:
-                    if native.value != candidate.value:
-                        skipped[f"conflicting_native_shares:{definition.field_name}"] += 1
-                    else:
-                        skipped["complementary_matches_native"] += 1
-                    continue
-                by_context[context] = candidate
+
+        examined += _extract_complementary_facts(
+            facts_mapping=validated_pair.facts_mapping,
+            validated_pair=validated_pair,
+            companyfacts_record=companyfacts_record,
+            submissions_record=submissions_record,
+            configuration=self._configuration,
+            normalized_at=normalized_at,
+            skipped=skipped,
+            by_context=by_context,
+        )
 
         facts = tuple(
             sorted(
@@ -288,7 +285,7 @@ class SecCompanyFactsNormalizer:
         return SecFactExtractionResult(
             companyfacts_record_id=companyfacts_record.record_id,
             submissions_record_id=submissions_record.record_id,
-            filings_indexed=len(filing_index.all()),
+            filings_indexed=len(validated_pair.filings_by_accession),
             facts_examined=examined,
             facts_selected=len(facts),
             facts=facts,
@@ -312,10 +309,59 @@ def sec_fact_to_observation(
 ) -> NormalizedObservation:
     """Convert one selected SEC fact into a stable normalized observation."""
     resolved = configuration or aapl_sec_configuration()
-    transformation_version = sec_fact_transformation_version(fact, resolved)
     normalized_at = _utc_datetime(normalized_at, "normalized_at")
-    _validate_companyfacts_record(companyfacts_record, resolved)
-    SecFilingIndex.from_raw_record(submissions_record, resolved)
+    validated_pair = validate_sec_snapshot_pair(
+        companyfacts_record,
+        submissions_record,
+        configuration=resolved,
+    )
+    return sec_fact_to_observation_from_pair(
+        fact,
+        companyfacts_record,
+        submissions_record,
+        normalized_at=normalized_at,
+        validated_pair=validated_pair,
+        configuration=resolved,
+    )
+
+
+def sec_fact_to_observation_from_pair(
+    fact: SecFundamentalFact,
+    companyfacts_record: RawRecord,
+    submissions_record: RawRecord,
+    *,
+    normalized_at: datetime,
+    validated_pair: SecValidatedSnapshotPair,
+    configuration: SecAssetConfiguration | None = None,
+) -> NormalizedObservation:
+    """Convert one selected SEC fact into an observation reusing a pre-validated pair."""
+    resolved = configuration or aapl_sec_configuration()
+    normalized_at = _utc_datetime(normalized_at, "normalized_at")
+    _assert_validated_pair(
+        validated_pair,
+        companyfacts_record=companyfacts_record,
+        submissions_record=submissions_record,
+        configuration=resolved,
+    )
+    return _fact_to_observation(
+        fact,
+        companyfacts_record=companyfacts_record,
+        submissions_record=submissions_record,
+        normalized_at=normalized_at,
+        configuration=resolved,
+    )
+
+
+def _fact_to_observation(
+    fact: SecFundamentalFact,
+    *,
+    companyfacts_record: RawRecord,
+    submissions_record: RawRecord,
+    normalized_at: datetime,
+    configuration: SecAssetConfiguration,
+) -> NormalizedObservation:
+    transformation_version = sec_fact_transformation_version(fact, configuration)
+    resolved = configuration
     if fact.asset_id != resolved.asset_id:
         raise SecCompanyFactsNormalizationError("fact does not match the configured SEC asset")
     if fact.companyfacts_record_id != companyfacts_record.record_id:
@@ -397,10 +443,223 @@ def sec_fact_to_observation(
     )
 
 
+def _extract_us_gaap_revenue_aliases(
+    *,
+    taxonomy_facts: Mapping[str, object],
+    validated_pair: SecValidatedSnapshotPair,
+    companyfacts_record: RawRecord,
+    submissions_record: RawRecord,
+    configuration: SecAssetConfiguration,
+    normalized_at: datetime,
+    skipped: Counter[str],
+    by_context: dict[tuple[object, ...], SecFundamentalFact],
+) -> int:
+    native_revenue_by_context = {
+        _complementary_context(fact): fact
+        for fact in by_context.values()
+        if fact.field_name == REVENUE_FIELD_NAME
+    }
+    selected_alias_by_context: dict[tuple[object, ...], SecFundamentalFact] = {}
+    examined = 0
+    for definition in SEC_US_GAAP_REVENUE_ALIAS_DEFINITIONS:
+        delta_examined, tag_facts = _extract_definition_facts(
+            taxonomy_facts,
+            definition=definition,
+            missing_concept_key=f"missing_revenue_alias:{definition.tag}",
+            missing_unit_key=f"missing_revenue_alias_unit:{definition.tag}",
+            filings_by_accession=validated_pair.filings_by_accession,
+            companyfacts_record=companyfacts_record,
+            submissions_record=submissions_record,
+            configuration=configuration,
+            normalized_at=normalized_at,
+            skipped=skipped,
+        )
+        examined += delta_examined
+        for candidate in tag_facts:
+            alias_context = _complementary_context(candidate)
+            native = native_revenue_by_context.get(alias_context)
+            if native is not None:
+                if native.value != candidate.value:
+                    skipped[f"conflicting_native_revenue:{definition.tag}"] += 1
+                else:
+                    skipped["revenue_alias_matches_native"] += 1
+                continue
+            prior_alias = selected_alias_by_context.get(alias_context)
+            if prior_alias is not None:
+                if prior_alias.value != candidate.value:
+                    raise ConflictingSecFactError(
+                        "contradictory values for SEC revenue alias context "
+                        f"{candidate.accession_number} ({prior_alias.tag} vs {candidate.tag})"
+                    )
+                skipped["revenue_alias_equivalent_duplicate"] += 1
+                continue
+            selected_alias_by_context[alias_context] = candidate
+            by_context[_fact_context(candidate)] = candidate
+    return examined
+
+
+def _extract_complementary_facts(
+    *,
+    facts_mapping: Mapping[str, object],
+    validated_pair: SecValidatedSnapshotPair,
+    companyfacts_record: RawRecord,
+    submissions_record: RawRecord,
+    configuration: SecAssetConfiguration,
+    normalized_at: datetime,
+    skipped: Counter[str],
+    by_context: dict[tuple[object, ...], SecFundamentalFact],
+) -> int:
+    native_shares_by_context = {
+        _complementary_context(fact): fact
+        for fact in by_context.values()
+        if fact.field_name == DEI_SHARES_FIELD_NAME
+    }
+    examined = 0
+    for definition in SEC_COMPLEMENTARY_FACT_DEFINITIONS:
+        complementary_raw = facts_mapping.get(definition.taxonomy)
+        if complementary_raw is None:
+            skipped[f"missing_complementary_concept:{definition.field_name}"] += 1
+            continue
+        complementary_facts = _require_mapping(
+            complementary_raw,
+            f"document.facts.{definition.taxonomy}",
+        )
+        delta_examined, tag_facts = _extract_definition_facts(
+            complementary_facts,
+            definition=definition,
+            missing_concept_key=f"missing_complementary_concept:{definition.field_name}",
+            missing_unit_key=f"missing_expected_unit:{definition.field_name}",
+            filings_by_accession=validated_pair.filings_by_accession,
+            companyfacts_record=companyfacts_record,
+            submissions_record=submissions_record,
+            configuration=configuration,
+            normalized_at=normalized_at,
+            skipped=skipped,
+        )
+        examined += delta_examined
+        for candidate in tag_facts:
+            native = native_shares_by_context.get(_complementary_context(candidate))
+            if native is not None:
+                if native.value != candidate.value:
+                    skipped[f"conflicting_native_shares:{definition.field_name}"] += 1
+                else:
+                    skipped["complementary_matches_native"] += 1
+                continue
+            by_context[_fact_context(candidate)] = candidate
+    return examined
+
+
+def _extract_definition_facts(
+    taxonomy_facts: Mapping[str, object],
+    *,
+    definition: SecFactDefinition,
+    missing_concept_key: str,
+    missing_unit_key: str,
+    filings_by_accession: Mapping[str, SecFilingMetadata],
+    companyfacts_record: RawRecord,
+    submissions_record: RawRecord,
+    configuration: SecAssetConfiguration,
+    normalized_at: datetime,
+    skipped: Counter[str],
+) -> tuple[int, list[SecFundamentalFact]]:
+    unit_facts = _unit_fact_list(
+        taxonomy_facts,
+        definition=definition,
+        missing_concept_key=missing_concept_key,
+        missing_unit_key=missing_unit_key,
+        skipped=skipped,
+    )
+    if unit_facts is None:
+        return 0, []
+    examined = 0
+    seen_in_tag: dict[tuple[object, ...], SecFundamentalFact] = {}
+    selected: list[SecFundamentalFact] = []
+    for position, raw_fact in enumerate(unit_facts):
+        examined += 1
+        candidate, reason = _parse_candidate(
+            definition,
+            raw_fact,
+            filings_by_accession,
+            companyfacts_record,
+            submissions_record,
+            configuration,
+            normalized_at=normalized_at,
+            position=position,
+        )
+        if candidate is None:
+            skipped[reason] += 1
+            continue
+        context = _fact_context(candidate)
+        existing = seen_in_tag.get(context)
+        if existing is not None:
+            if existing.value != candidate.value:
+                raise ConflictingSecFactError(
+                    "contradictory values for SEC fact context "
+                    f"{candidate.field_name} {candidate.accession_number}"
+                )
+            skipped["duplicate_identical"] += 1
+            continue
+        seen_in_tag[context] = candidate
+        selected.append(candidate)
+    return examined, selected
+
+
+def _unit_fact_list(
+    taxonomy_facts: Mapping[str, object],
+    *,
+    definition: SecFactDefinition,
+    missing_concept_key: str,
+    missing_unit_key: str,
+    skipped: Counter[str],
+) -> list[object] | None:
+    concept = taxonomy_facts.get(definition.tag)
+    if concept is None:
+        skipped[missing_concept_key] += 1
+        return None
+    concept_mapping = _require_mapping(
+        concept,
+        f"document.facts.{definition.taxonomy}.{definition.tag}",
+    )
+    units = _require_mapping(
+        concept_mapping.get("units"),
+        f"document.facts.{definition.taxonomy}.{definition.tag}.units",
+    )
+    unit_facts = units.get(definition.unit)
+    if unit_facts is None:
+        skipped[missing_unit_key] += 1
+        return None
+    if not isinstance(unit_facts, list):
+        raise MalformedSecCompanyFactsError(
+            f"{definition.unit} facts for {definition.tag} must be a list"
+        )
+    return unit_facts
+
+
+def _assert_validated_pair(
+    validated_pair: SecValidatedSnapshotPair,
+    *,
+    companyfacts_record: RawRecord,
+    submissions_record: RawRecord,
+    configuration: SecAssetConfiguration,
+) -> None:
+    if validated_pair.configuration != configuration:
+        raise SecCompanyFactsNormalizationError(
+            "validated snapshot pair does not match configured SEC asset"
+        )
+    if validated_pair.companyfacts_record_id != companyfacts_record.record_id:
+        raise SecCompanyFactsNormalizationError(
+            "fact or extraction does not reference the validated Company Facts RawRecord"
+        )
+    if validated_pair.submissions_record_id != submissions_record.record_id:
+        raise SecCompanyFactsNormalizationError(
+            "fact or extraction does not reference the validated Submissions RawRecord"
+        )
+
+
 def _parse_candidate(
     definition: SecFactDefinition,
     raw_fact: object,
-    filing_index: SecFilingIndex,
+    filings_by_accession: Mapping[str, SecFilingMetadata],
     companyfacts_record: RawRecord,
     submissions_record: RawRecord,
     configuration: SecAssetConfiguration,
@@ -432,7 +691,7 @@ def _parse_candidate(
     filed_date = _parse_date(fact.get("filed"), "filed")
     period_end = _parse_date(fact.get("end"), "end")
     frame = _optional_string(fact.get("frame"), "frame")
-    metadata = filing_index.get(accession)
+    metadata = filings_by_accession.get(accession)
     if metadata is None:
         return None, "missing_filing_metadata"
     if metadata.form != form:
@@ -544,14 +803,54 @@ def sec_transformation_version(configuration: SecAssetConfiguration) -> str:
     return GENERIC_TRANSFORMATION_VERSION
 
 
+def sec_fundamental_query_transformation_versions(
+    configuration: SecAssetConfiguration,
+) -> tuple[str, ...]:
+    """Return the exact observation versions accepted by core PIT and refresh readers."""
+    base_version = sec_transformation_version(configuration)
+    if configuration.accounting_standard is SecAccountingStandard.US_GAAP:
+        return (base_version, REVENUE_ALIAS_TRANSFORMATION_VERSION)
+    return (base_version,)
+
+
+def sec_expected_observation_transformation_version(
+    *,
+    taxonomy: str,
+    field_name: str,
+    tag: str,
+    configuration: SecAssetConfiguration,
+) -> str:
+    """Return the sole valid transformation version for one observation identity tuple."""
+    if taxonomy == DEI_TAXONOMY:
+        if field_name != DEI_SHARES_FIELD_NAME:
+            raise SecCompanyFactsNormalizationError(
+                "SEC DEI observation must be shares outstanding"
+            )
+        return DEI_SHARES_TRANSFORMATION_VERSION
+    if taxonomy != configuration.accounting_standard.value:
+        raise SecCompanyFactsNormalizationError(
+            "SEC observation taxonomy does not match its configured issuer"
+        )
+    if is_us_gaap_revenue_alias_tag(
+        taxonomy=taxonomy,
+        field_name=field_name,
+        tag=tag,
+    ):
+        return REVENUE_ALIAS_TRANSFORMATION_VERSION
+    return sec_transformation_version(configuration)
+
+
 def sec_fact_transformation_version(
     fact: SecFundamentalFact,
     configuration: SecAssetConfiguration,
 ) -> str:
-    """Version the complementary DEI concept independently from native facts."""
-    if fact.taxonomy == DEI_TAXONOMY:
-        return DEI_SHARES_TRANSFORMATION_VERSION
-    return sec_transformation_version(configuration)
+    """Version native, DEI complementary, and US GAAP revenue alias facts explicitly."""
+    return sec_expected_observation_transformation_version(
+        taxonomy=fact.taxonomy,
+        field_name=fact.field_name,
+        tag=fact.tag,
+        configuration=configuration,
+    )
 
 
 def _fact_context(fact: SecFundamentalFact) -> tuple[object, ...]:

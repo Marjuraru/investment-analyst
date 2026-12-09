@@ -18,7 +18,7 @@ from investment_analyst.application.sec_fundamental_refresh_models import (
 from investment_analyst.core.models import DataQuality
 from investment_analyst.providers.asset_config import SecAssetConfiguration
 from investment_analyst.providers.fundamentals.sec_companyfacts_normalizer import (
-    sec_transformation_version,
+    sec_fundamental_query_transformation_versions,
 )
 from investment_analyst.providers.fundamentals.sec_diagnostic_models import (
     SecFundamentalDiagnosticRequest,
@@ -295,14 +295,21 @@ class SecIssuerFundamentalRefreshPipeline:
         self,
         request: SecIssuerFundamentalRefreshRequest,
     ) -> datetime:
-        transformation_version = sec_transformation_version(self._configuration)
-        minimum_known_at = self._storage.observations.minimum_available_at(
-            asset_id=self._configuration.asset_id,
-            source_id=self._configuration.companyfacts_source_id,
-            frequency=request.frequency,
-            quality=DataQuality.VALID,
-            transformation_version=transformation_version,
-        )
+        minima = [
+            minimum
+            for version in sec_fundamental_query_transformation_versions(self._configuration)
+            if (
+                minimum := self._storage.observations.minimum_available_at(
+                    asset_id=self._configuration.asset_id,
+                    source_id=self._configuration.companyfacts_source_id,
+                    frequency=request.frequency,
+                    quality=DataQuality.VALID,
+                    transformation_version=version,
+                )
+            )
+            is not None
+        ]
+        minimum_known_at = min(minima) if minima else None
         effective = (
             request.requested_known_at
             if request.requested_known_at is not None

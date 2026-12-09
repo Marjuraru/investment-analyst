@@ -125,22 +125,30 @@ def test_resolve_known_at_direct_aggregate_and_too_early_error() -> None:
         SecIssuerFundamentalKnownAtTooEarlyError,
         SecIssuerFundamentalRefreshPipeline,
     )
-    from investment_analyst.providers.asset_config import SecAssetConfiguration
+    from investment_analyst.providers.asset_config import (
+        SecAccountingStandard,
+        SecAssetConfiguration,
+    )
     from investment_analyst.providers.fundamentals.sec_companyfacts_normalizer import (
         sec_transformation_version,
     )
+    from investment_analyst.providers.fundamentals.sec_fact_models import (
+        REVENUE_ALIAS_TRANSFORMATION_VERSION,
+    )
 
     class FakeObservations:
-        def __init__(self, min_time: datetime | None) -> None:
-            self.min_time = min_time
+        def __init__(self, by_version: dict[str, datetime | None] | datetime | None) -> None:
+            self.by_version = by_version
             self.calls: list[dict[str, object]] = []
 
         def minimum_available_at(self, **kwargs: object) -> datetime | None:
             self.calls.append(kwargs)
-            return self.min_time
+            if isinstance(self.by_version, dict):
+                return self.by_version.get(str(kwargs.get("transformation_version")))
+            return self.by_version
 
     class FakeStorage:
-        def __init__(self, min_time: datetime | None) -> None:
+        def __init__(self, min_time: dict[str, datetime | None] | datetime | None) -> None:
             self.observations = FakeObservations(min_time)
 
         def require_open(self) -> None:
@@ -176,11 +184,12 @@ def test_resolve_known_at_direct_aggregate_and_too_early_error() -> None:
     )
     resolved = pipeline._resolve_known_at(req_ok)
     assert resolved == datetime(2026, 5, 1, tzinfo=UTC)
-    assert len(storage.observations.calls) == 1
+    assert len(storage.observations.calls) == 2
     assert storage.observations.calls[0]["asset_id"] == "equity:us:amd"
-    assert storage.observations.calls[0]["transformation_version"] == sec_transformation_version(
-        config
-    )
+    assert [call["transformation_version"] for call in storage.observations.calls] == [
+        sec_transformation_version(config),
+        REVENUE_ALIAS_TRANSFORMATION_VERSION,
+    ]
 
     req_early = SecIssuerFundamentalRefreshRequest(
         asset_id="equity:us:amd",
@@ -190,6 +199,108 @@ def test_resolve_known_at_direct_aggregate_and_too_early_error() -> None:
     with pytest.raises(SecIssuerFundamentalKnownAtTooEarlyError) as exc_info:
         pipeline._resolve_known_at(req_early)
     assert exc_info.value.minimum_known_at == min_time
+
+    # Case 1 & 2 & 3 & 4: US GAAP alias-only, min across native+alias, AAPL, partial None.
+    alias_only_storage = FakeStorage(
+        {REVENUE_ALIAS_TRANSFORMATION_VERSION: datetime(2024, 3, 1, 21, tzinfo=UTC)}
+    )
+    alias_only_pipeline = SecIssuerFundamentalRefreshPipeline(
+        alias_only_storage,  # type: ignore[arg-type]
+        configuration=config,
+        fetch_pipeline=None,  # type: ignore[arg-type]
+        observation_pipeline=None,  # type: ignore[arg-type]
+        metric_pipeline=None,  # type: ignore[arg-type]
+        diagnostic_pipeline=None,  # type: ignore[arg-type]
+        clock=lambda: datetime(2026, 7, 28, 15, tzinfo=UTC),
+    )
+    with pytest.raises(SecIssuerFundamentalKnownAtTooEarlyError) as alias_exc:
+        alias_only_pipeline._resolve_known_at(
+            SecIssuerFundamentalRefreshRequest(
+                asset_id="equity:us:amd",
+                frequency=DataFrequency.ANNUAL,
+                requested_known_at=datetime(2024, 2, 1, 21, tzinfo=UTC),
+            )
+        )
+    assert alias_exc.value.minimum_known_at == datetime(2024, 3, 1, 21, tzinfo=UTC)
+
+    aapl_config = SecAssetConfiguration(
+        asset_id="equity:us:aapl",
+        cik="0000320193",
+        ticker="AAPL",
+        submissions_source_id="sec-edgar:aapl:submissions",
+        companyfacts_source_id="sec-edgar:aapl:companyfacts",
+        name="Apple Inc.",
+        asset_class="equity",  # type: ignore[arg-type]
+        quote_currency="USD",
+        exchange="NASDAQ",
+    )
+    mixed_storage = FakeStorage(
+        {
+            sec_transformation_version(aapl_config): datetime(2025, 1, 1, 21, tzinfo=UTC),
+            REVENUE_ALIAS_TRANSFORMATION_VERSION: datetime(2019, 1, 1, 21, tzinfo=UTC),
+        }
+    )
+    aapl_pipeline = SecIssuerFundamentalRefreshPipeline(
+        mixed_storage,  # type: ignore[arg-type]
+        configuration=aapl_config,
+        fetch_pipeline=None,  # type: ignore[arg-type]
+        observation_pipeline=None,  # type: ignore[arg-type]
+        metric_pipeline=None,  # type: ignore[arg-type]
+        diagnostic_pipeline=None,  # type: ignore[arg-type]
+        clock=lambda: datetime(2026, 7, 28, 15, tzinfo=UTC),
+    )
+    assert aapl_pipeline._resolve_known_at(
+        SecIssuerFundamentalRefreshRequest(
+            asset_id="equity:us:aapl",
+            frequency=DataFrequency.ANNUAL,
+            requested_known_at=datetime(2020, 1, 1, tzinfo=UTC),
+        )
+    ) == datetime(2020, 1, 1, tzinfo=UTC)
+    with pytest.raises(SecIssuerFundamentalKnownAtTooEarlyError) as mixed_exc:
+        aapl_pipeline._resolve_known_at(
+            SecIssuerFundamentalRefreshRequest(
+                asset_id="equity:us:aapl",
+                frequency=DataFrequency.ANNUAL,
+                requested_known_at=datetime(2018, 1, 1, tzinfo=UTC),
+            )
+        )
+    assert mixed_exc.value.minimum_known_at == datetime(2019, 1, 1, 21, tzinfo=UTC)
+    assert len(mixed_storage.observations.calls) == 4
+
+    # Case 5: IFRS queries only its single native transformation version.
+    ifrs_config = SecAssetConfiguration(
+        asset_id="equity:us:tsm",
+        cik="0001046179",
+        ticker="TSM",
+        submissions_source_id="sec-edgar:tsm:submissions",
+        companyfacts_source_id="sec-edgar:tsm:companyfacts",
+        name="Taiwan Semiconductor",
+        asset_class="equity",  # type: ignore[arg-type]
+        quote_currency="USD",
+        exchange="NYSE",
+        accounting_standard=SecAccountingStandard.IFRS,
+    )
+    ifrs_storage = FakeStorage(datetime(2024, 4, 1, 21, tzinfo=UTC))
+    ifrs_pipeline = SecIssuerFundamentalRefreshPipeline(
+        ifrs_storage,  # type: ignore[arg-type]
+        configuration=ifrs_config,
+        fetch_pipeline=None,  # type: ignore[arg-type]
+        observation_pipeline=None,  # type: ignore[arg-type]
+        metric_pipeline=None,  # type: ignore[arg-type]
+        diagnostic_pipeline=None,  # type: ignore[arg-type]
+        clock=lambda: datetime(2026, 7, 28, 15, tzinfo=UTC),
+    )
+    assert ifrs_pipeline._resolve_known_at(
+        SecIssuerFundamentalRefreshRequest(
+            asset_id="equity:us:tsm",
+            frequency=DataFrequency.ANNUAL,
+            requested_known_at=datetime(2025, 1, 1, tzinfo=UTC),
+        )
+    ) == datetime(2025, 1, 1, tzinfo=UTC)
+    assert len(ifrs_storage.observations.calls) == 1
+    assert ifrs_storage.observations.calls[0]["transformation_version"] == (
+        sec_transformation_version(ifrs_config)
+    )
 
 
 def test_sec_fundamental_refresh_subprocess_memory_and_latency_gate(tmp_path) -> None:

@@ -665,3 +665,172 @@ def test_evidence_plan_is_unresolved_without_v1_and_verify_rejects_missing_bindi
     assert missing.conflicts
     assert missing.conflicts[0].detail
     assert missing.conflicts[0].field_differences
+
+
+def test_sec_validation_cost_and_parity_in_provenance_resolver_and_alias_reconstruction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import investment_analyst.providers.fundamentals.sec_companyfacts_normalizer as norm_module
+    from investment_analyst.providers.fundamentals.sec_fact_models import (
+        REVENUE_ALIAS_TRANSFORMATION_VERSION,
+    )
+    from investment_analyst.providers.fundamentals.sec_filing_index import SecFilingIndex
+    from investment_analyst.providers.fundamentals.sec_provenance import build_evidence_resolver
+    from investment_analyst.workspace.sec_provenance_models import (
+        SecProvenanceUnavailableError,
+    )
+
+    configuration = aapl_sec_configuration()
+    service = WorkspaceService(environ={}, home=tmp_path)
+    source_root = service.initialize(tmp_path / "source", format_version=1).paths.root
+    destination_root = service.initialize(tmp_path / "destination", format_version=2).paths.root
+
+    submissions_bytes, companyfacts_bytes = _prepared_documents(
+        "alias-provenance",
+        annual=True,
+        quarterly=True,
+    )
+    cf_doc = json.loads(companyfacts_bytes)
+    native_rev = cf_doc["facts"]["us-gaap"].pop(
+        "RevenueFromContractWithCustomerExcludingAssessedTax"
+    )
+    cf_doc["facts"]["us-gaap"]["Revenues"] = native_rev
+    companyfacts_bytes = json.dumps(cf_doc, separators=(",", ":"), sort_keys=True).encode()
+
+    source_storage = service.open_storage(
+        service.resolve(source_root), WorkspaceAccessMode.READ_WRITE
+    )
+    with source_storage:
+        source_storage.assets.upsert(create_sec_aapl_asset())
+        for definition in get_sec_source_definitions(configuration):
+            source_storage.sources.upsert(definition)
+        client = SecEdgarClient(
+            FixtureTransport(submissions_bytes, companyfacts_bytes),
+            SecEdgarIdentity("Investment Analyst integration@example.com"),
+            cik=configuration.cik,
+            ticker=configuration.ticker,
+            sleep=lambda _: None,
+            clock=lambda: ORIGINAL_RETRIEVAL,
+        )
+        records = tuple(
+            sec_document_to_raw_record(document, configuration)
+            for document in client.fetch_issuer_documents().documents
+        )
+        for record in records:
+            source_storage.raw_records.save(record)
+        source_obs_first = [
+            sec_fact_to_observation(
+                item,
+                records[1],
+                records[0],
+                normalized_at=NORMALIZED_AT,
+                configuration=configuration,
+            )
+            for item in SecCompanyFactsNormalizer(configuration)
+            .extract(records[1], records[0], normalized_at=NORMALIZED_AT)
+            .facts
+            if item.frequency.value == "annual"
+        ]
+        # Second normalized_at cut for the quarterly fact reusing the exact same raw pair.
+        second_cut = LATER_NORMALIZED_AT
+        quarterly_fact = next(
+            item
+            for item in SecCompanyFactsNormalizer(configuration)
+            .extract(records[1], records[0], normalized_at=second_cut)
+            .facts
+            if item.field_name == "fundamental.revenue" and item.frequency.value == "quarterly"
+        )
+        extra_obs = sec_fact_to_observation(
+            quarterly_fact,
+            records[1],
+            records[0],
+            normalized_at=second_cut,
+            configuration=configuration,
+        )
+        source_obs = (*source_obs_first, extra_obs)
+        source_storage.observations.save_many(source_obs)
+
+    destination_storage = service.open_storage(
+        service.resolve(destination_root), WorkspaceAccessMode.READ_WRITE
+    )
+    with destination_storage:
+        destination_storage.assets.upsert(create_sec_aapl_asset())
+        for definition in get_sec_source_definitions(configuration):
+            destination_storage.sources.upsert(definition)
+        later_submissions, _ = _prepared_documents(
+            "alias-provenance",
+            annual=True,
+            quarterly=False,
+        )
+        later_client = SecEdgarClient(
+            FixtureTransport(later_submissions, companyfacts_bytes),
+            SecEdgarIdentity("Investment Analyst integration@example.com"),
+            cik=configuration.cik,
+            ticker=configuration.ticker,
+            sleep=lambda _: None,
+            clock=lambda: LATER_RETRIEVAL,
+        )
+        current_records = tuple(
+            sec_document_to_raw_record(document, configuration)
+            for document in later_client.fetch_issuer_documents().documents
+        )
+        destination_storage.raw_records.save(current_records[1])
+        destination_storage.raw_records.save(current_records[0])
+        destination_storage.raw_records.save(records[0])
+        destination_storage.observations.save_many(source_obs)
+
+    storage, source = _service_opens(service, source_root, destination_root)
+    with storage, source:
+        plan = _evidence_service(
+            service, storage, source, configuration, source_root=source_root
+        ).build_plan()
+    _apply_evidence(service, destination_root, configuration, plan)
+
+    read_storage = service.open_storage(
+        service.resolve(destination_root), WorkspaceAccessMode.READ_ONLY
+    )
+    with read_storage:
+        resolver = build_evidence_resolver(
+            read_storage,
+            configuration=configuration,
+            normalizer=SecCompanyFactsNormalizer(configuration),
+        )
+        assert resolver is not None
+        cf_record = read_storage.raw_records.get(current_records[1].record_id)
+        alias_observations = [
+            obs
+            for obs in read_storage.observations.list(asset_id=configuration.asset_id)
+            if obs.field_name == "fundamental.revenue"
+        ]
+        assert len(alias_observations) == 2
+        assert all(
+            obs.transformation_version == REVENUE_ALIAS_TRANSFORMATION_VERSION
+            for obs in alias_observations
+        )
+
+        counts = {"cf_validate": 0, "index_build": 0}
+        orig_cf = norm_module._validate_companyfacts_record
+        orig_idx = SecFilingIndex.from_raw_record
+
+        def counted_cf(*args: object, **kwargs: object) -> object:
+            counts["cf_validate"] += 1
+            return orig_cf(*args, **kwargs)  # type: ignore[arg-type]
+
+        def counted_idx(*args: object, **kwargs: object) -> SecFilingIndex:
+            counts["index_build"] += 1
+            return orig_idx(*args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(norm_module, "_validate_companyfacts_record", counted_cf)
+        monkeypatch.setattr(SecFilingIndex, "from_raw_record", counted_idx)
+
+        for obs in alias_observations:
+            assert resolver.resolve(obs, companyfacts_record=cf_record) == obs
+        # Distinct normalized_at cuts share the same validated snapshot pair inside the resolver.
+        assert counts == {"cf_validate": 1, "index_build": 1}
+
+        tampered = alias_observations[0].model_copy(
+            update={"value": alias_observations[0].value + 1}
+        )
+        with pytest.raises(SecProvenanceUnavailableError):
+            resolver.resolve(tampered, companyfacts_record=cf_record)
