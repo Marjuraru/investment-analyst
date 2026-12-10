@@ -15,13 +15,17 @@ from investment_analyst.core.models import (
     NormalizedObservation,
     SourceReference,
 )
-from investment_analyst.providers.asset_config import SecAssetConfiguration
+from investment_analyst.providers.asset_config import (
+    SecAccountingStandard,
+    SecAssetConfiguration,
+)
 from investment_analyst.providers.fundamentals.sec_companyfacts_normalizer import (
     GENERIC_TRANSFORMATION_VERSION,
 )
 from investment_analyst.providers.fundamentals.sec_fact_models import (
     ASSET_ID,
     COMPANYFACTS_SOURCE_ID,
+    REVENUE_ALIAS_TRANSFORMATION_VERSION,
     TRANSFORMATION_VERSION,
 )
 from investment_analyst.providers.fundamentals.sec_point_in_time_service import (
@@ -698,3 +702,169 @@ def test_raise_mode_serialization_keeps_legacy_keys() -> None:
         "traceability_verified",
     }
     assert "conflict_fields" not in payload["periods"][0]
+
+
+def test_sec_pit_conflicts_and_provenance_revenue_alias_support_and_rejection() -> None:
+    revenues_alias = _observation(
+        value="125",
+        period_end=date(2024, 9, 28),
+        available_at=datetime(2024, 11, 1, 20, tzinfo=UTC),
+        accession="0000320193-24-000001",
+        transformation_version=REVENUE_ALIAS_TRANSFORMATION_VERSION,
+        record_key_updates={"tag": "Revenues"},
+    )
+    sales_alias = _observation(
+        value="110",
+        period_end=date(2023, 9, 30),
+        available_at=datetime(2023, 11, 3, 20, tzinfo=UTC),
+        accession="0000320193-23-000001",
+        transformation_version=REVENUE_ALIAS_TRANSFORMATION_VERSION,
+        record_key_updates={"tag": "SalesRevenueNet"},
+    )
+    native_latest = _observation(
+        value="140",
+        period_end=date(2025, 9, 27),
+        available_at=datetime(2025, 10, 31, 20, tzinfo=UTC),
+        accession="0000320193-25-000001",
+        transformation_version=TRANSFORMATION_VERSION,
+    )
+    service = SecAaplFundamentalPointInTimeService(  # type: ignore[arg-type]
+        _Storage([revenues_alias, sales_alias, native_latest])
+    )
+    result = service.query(_query(datetime(2026, 1, 1, tzinfo=UTC)))
+
+    assert result.observations_eligible == 3
+    assert [
+        (period.period_end.date(), period.facts[0].value, period.facts[0].tag)
+        for period in result.periods
+    ] == [
+        (date(2023, 9, 30), Decimal("110"), "SalesRevenueNet"),
+        (date(2024, 9, 28), Decimal("125"), "Revenues"),
+        (
+            date(2025, 9, 27),
+            Decimal("140"),
+            "RevenueFromContractWithCustomerExcludingAssessedTax",
+        ),
+    ]
+
+    # Conflicting equal-available_at revisions still fail in RAISE and surface in REPORT.
+    tied_rev = _observation(
+        value="125",
+        period_end=date(2024, 9, 28),
+        available_at=datetime(2024, 11, 1, 20, tzinfo=UTC),
+        accession="0000320193-24-000001",
+        transformation_version=REVENUE_ALIAS_TRANSFORMATION_VERSION,
+        record_key_updates={"tag": "Revenues"},
+    )
+    tied_native = _observation(
+        value="126",
+        period_end=date(2024, 9, 28),
+        available_at=datetime(2024, 11, 1, 20, tzinfo=UTC),
+        accession="0000320193-24-000002",
+        transformation_version=TRANSFORMATION_VERSION,
+    )
+    tie_service = SecAaplFundamentalPointInTimeService(  # type: ignore[arg-type]
+        _Storage([tied_rev, tied_native])
+    )
+    with pytest.raises(AmbiguousSecFundamentalRevisionError):
+        tie_service.query(_query(datetime(2026, 1, 1, tzinfo=UTC)))
+    reported = tie_service.query(
+        _query(
+            datetime(2026, 1, 1, tzinfo=UTC),
+            ambiguity_policy=SecFundamentalAmbiguityPolicy.REPORT,
+        )
+    )
+    assert len(reported.conflicts) == 1
+    assert reported.conflicts[0].field_name == "fundamental.revenue"
+
+    # Reject invalid alias usage: wrong field, IFRS issuer, native/unknown tag, version mismatch.
+    bad_cases = [
+        (
+            SecAaplFundamentalPointInTimeService(
+                _Storage(
+                    [
+                        _observation(
+                            field_name="fundamental.net_income",
+                            transformation_version=REVENUE_ALIAS_TRANSFORMATION_VERSION,
+                            record_key_updates={"tag": "Revenues"},
+                        )
+                    ]
+                )  # type: ignore[arg-type]
+            ),
+            "fundamental.revenue",
+        ),
+        (
+            SecAaplFundamentalPointInTimeService(
+                _Storage(
+                    [
+                        _observation(
+                            transformation_version=REVENUE_ALIAS_TRANSFORMATION_VERSION,
+                        )
+                    ]
+                )  # type: ignore[arg-type]
+            ),
+            "transformation version",
+        ),
+        (
+            SecAaplFundamentalPointInTimeService(
+                _Storage(
+                    [
+                        _observation(
+                            transformation_version=TRANSFORMATION_VERSION,
+                            record_key_updates={"tag": "Revenues"},
+                        )
+                    ]
+                )  # type: ignore[arg-type]
+            ),
+            "transformation version",
+        ),
+        (
+            SecAaplFundamentalPointInTimeService(
+                _Storage(
+                    [
+                        _observation(
+                            transformation_version=REVENUE_ALIAS_TRANSFORMATION_VERSION,
+                            record_key_updates={"tag": "OtherRevenueTag"},
+                        )
+                    ]
+                )  # type: ignore[arg-type]
+            ),
+            "tag",
+        ),
+        (
+            SecIssuerFundamentalPointInTimeService(
+                _Storage(
+                    [
+                        _observation(
+                            asset_id="equity:us:tsm",
+                            source_id="sec-edgar:tsm:companyfacts",
+                            transformation_version=REVENUE_ALIAS_TRANSFORMATION_VERSION,
+                            record_key_updates={"taxonomy": "ifrs-full", "tag": "Revenues"},
+                        )
+                    ]
+                ),  # type: ignore[arg-type]
+                SecAssetConfiguration(
+                    asset_id="equity:us:tsm",
+                    cik="0001046179",
+                    ticker="TSM",
+                    submissions_source_id="sec-edgar:tsm:submissions",
+                    companyfacts_source_id="sec-edgar:tsm:companyfacts",
+                    name="Taiwan Semiconductor",
+                    asset_class=AssetClass.EQUITY,
+                    quote_currency="USD",
+                    exchange="NYSE",
+                    accounting_standard=SecAccountingStandard.IFRS,
+                ),
+            ),
+            "non-US-GAAP",
+        ),
+    ]
+    for bad_service, match in bad_cases:
+        with pytest.raises(MalformedSecFundamentalObservationError, match=match):
+            bad_service.query(
+                SecFundamentalQuery(
+                    asset_id=bad_service.configuration.asset_id,
+                    known_at=datetime(2026, 1, 1, tzinfo=UTC),
+                    frequency=DataFrequency.ANNUAL,
+                )
+            )

@@ -109,3 +109,30 @@ append-only):
   confidence/quality difference matches `recency_factor(computed_at, available_at, frequency)`
   exactly, while still rejecting contradictory or unverified revisions with
   `AmbiguousStoredDiagnosticRevisionError`.
+
+## US GAAP revenue concept selection and pair validation reuse
+
+US GAAP normalization prioritizes the native ASC 606 tag
+`RevenueFromContractWithCustomerExcludingAssessedTax` (`sec-aapl-companyfacts-normalizer-v1` for Apple
+and `sec-companyfacts-normalizer-v2` for generic US GAAP issuers). When the native concept is absent
+in a validated `10-K`/`10-K/A` (`FY`) or discrete `10-Q`/`10-Q/A` (`Q1`/`Q2`/`Q3`) USD filing context,
+normalization admits a closed consolidated fallback ordered by `Revenues`, then `SalesRevenueNet`,
+versioned explicitly as `sec-us-gaap-revenue-alias-v1` while preserving the source tag in `record_key`:
+
+- Native precedence: if the native tag exists in the same filing context, it always wins; an equal
+  alias is skipped as `revenue_alias_matches_native` and a differing alias (such as total revenue +
+  other income) is skipped as `conflicting_native_revenue:<tag>` without altering native facts or IDs.
+- Competing aliases: when native is absent and both aliases share a context with equal values, `Revenues`
+  is selected and `SalesRevenueNet` is skipped as `revenue_alias_equivalent_duplicate`; conflicting
+  values without a native baseline fail fast with `ConflictingSecFactError`.
+- Strict isolation: IFRS issuers retain `sec-companyfacts-normalizer-ifrs-v1` without US GAAP fallback;
+  `SecIssuerFundamentalPointInTimeService` and `SecIssuerFundamentalResearchService` admit
+  `sec-us-gaap-revenue-alias-v1` only for US GAAP `fundamental.revenue` (`USD`, `Revenues` or
+  `SalesRevenueNet`); `SecIssuerFundamentalRefreshPipeline._resolve_known_at` computes the minimum
+  `available_at` over the issuer's accepted transformation versions (`<= 2` bounded aggregate calls for
+  US GAAP, `1` for IFRS).
+- Pair validation reuse: `SecValidatedSnapshotPair` validates each distinguishable
+  `(companyfacts_record, submissions_record)` envelope and indexes its `Submissions` accessions in O(1)
+  once per pair across candidate extraction, observation generation/verification, and
+  `SecAcquisitionProvenanceResolver`, eliminating O(N) redundant JSON/index validation passes without
+  disabling standalone `sec_fact_to_observation` validation or provenance integrity checks.

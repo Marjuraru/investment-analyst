@@ -485,3 +485,146 @@ def test_sec_refresh_materializes_local_valuation_after_the_same_provider_fetch(
     assert summary.valuation_metric_results_created == 6
     assert summary.valuation_metrics_not_evaluable == 5
     assert summary.metric_results_created == sum(summary.metric_counts.values()) + 6
+
+
+def test_sec_revenue_alias_refresh_end_to_end_metrics_diagnostic_research_and_replay(
+    tmp_path: Path,
+) -> None:
+    from investment_analyst.analytics.fundamentals.research_models import (
+        AaplFundamentalResearchRequest,
+    )
+    from investment_analyst.analytics.fundamentals.research_service import (
+        SecIssuerFundamentalResearchService,
+    )
+    from investment_analyst.providers.fundamentals.sec_fact_models import (
+        REVENUE_ALIAS_TRANSFORMATION_VERSION,
+    )
+
+    submissions = {
+        "cik": _CONFIGURATION.cik,
+        "name": _CONFIGURATION.name,
+        "tickers": [_CONFIGURATION.ticker],
+        "exchanges": [_CONFIGURATION.exchange],
+        "filings": {
+            "recent": {
+                "accessionNumber": ["0000002488-25-000001", _ANNUAL_ACCN],
+                "filingDate": ["2025-02-05", "2026-02-04"],
+                "reportDate": ["2024-12-28", "2025-12-27"],
+                "acceptanceDateTime": [
+                    "2025-02-05T21:00:00Z",
+                    "2026-02-04T21:00:00Z",
+                ],
+                "form": ["10-K", "10-K"],
+                "primaryDocument": ["amd-20241228.htm", "amd-20251227.htm"],
+            },
+            "files": [],
+        },
+    }
+
+    def annual_duration(year: int, val: str) -> dict[str, str]:
+        return {
+            "start": f"{year - 1}-12-29",
+            "end": f"{year}-12-28" if year == 2024 else "2025-12-27",
+            "val": val,
+            "accn": "0000002488-25-000001" if year == 2024 else _ANNUAL_ACCN,
+            "fy": str(year),
+            "fp": "FY",
+            "form": "10-K",
+            "filed": "2025-02-05" if year == 2024 else "2026-02-04",
+        }
+
+    def annual_instant(year: int, val: str) -> dict[str, str]:
+        item = annual_duration(year, val)
+        del item["start"]
+        return item
+
+    companyfacts = {
+        "cik": _CONFIGURATION.cik,
+        "entityName": _CONFIGURATION.name,
+        "facts": {
+            "us-gaap": {
+                "Revenues": {"units": {"USD": [annual_duration(2024, "8000")]}},
+                "SalesRevenueNet": {"units": {"USD": [annual_duration(2025, "10000")]}},
+                "NetIncomeLoss": {
+                    "units": {"USD": [annual_duration(2024, "800"), annual_duration(2025, "1200")]}
+                },
+                "Assets": {
+                    "units": {"USD": [annual_instant(2024, "16000"), annual_instant(2025, "20000")]}
+                },
+                "Liabilities": {
+                    "units": {"USD": [annual_instant(2024, "6000"), annual_instant(2025, "7000")]}
+                },
+                "StockholdersEquity": {
+                    "units": {"USD": [annual_instant(2024, "10000"), annual_instant(2025, "13000")]}
+                },
+                "GrossProfit": {
+                    "units": {"USD": [annual_duration(2024, "3200"), annual_duration(2025, "4500")]}
+                },
+                "OperatingIncomeLoss": {
+                    "units": {"USD": [annual_duration(2024, "1200"), annual_duration(2025, "2000")]}
+                },
+            }
+        },
+    }
+    docs = (
+        json.dumps(submissions, separators=(",", ":"), sort_keys=True).encode(),
+        json.dumps(companyfacts, separators=(",", ":"), sort_keys=True).encode(),
+    )
+
+    with LocalStorage(StoragePaths.from_root(tmp_path)) as storage:
+        pipeline, _ = _pipeline(storage, documents=docs)
+        summary = pipeline.run(_request())
+
+        assert summary.observations_created == 14
+        revenues = storage.observations.list(
+            asset_id=_CONFIGURATION.asset_id,
+            field_names={"fundamental.revenue"},
+        )
+        assert {item.transformation_version for item in revenues} == {
+            REVENUE_ALIAS_TRANSFORMATION_VERSION
+        }
+
+        pit = SecIssuerFundamentalPointInTimeService(storage, _CONFIGURATION).query(
+            SecFundamentalQuery(
+                asset_id=_CONFIGURATION.asset_id,
+                known_at=_KNOWN_AT,
+                frequency=DataFrequency.ANNUAL,
+            )
+        )
+        assert [p.period_end.date().isoformat() for p in pit.periods] == [
+            "2024-12-28",
+            "2025-12-27",
+        ]
+        assert pit.periods[-1].is_complete is True
+
+        metrics = {
+            item.metric_key: item.value
+            for item in storage.metric_results.list(asset_id=_CONFIGURATION.asset_id)
+            if item.as_of.date().isoformat() == "2025-12-27"
+        }
+        assert metrics["fundamental.net_margin"] == Decimal("0.12")
+        assert metrics["fundamental.revenue_yoy_growth"] == Decimal("0.25")
+        assert len(storage.diagnostics.list(asset_id=_CONFIGURATION.asset_id)) == 1
+
+        research = SecIssuerFundamentalResearchService(
+            storage,
+            configuration=_CONFIGURATION,
+        ).query(
+            AaplFundamentalResearchRequest(
+                known_at=_KNOWN_AT,
+                frequency=DataFrequency.ANNUAL,
+            )
+        )
+        latest_research = {
+            metric.metric_key: metric.value for metric in research.periods[-1].metrics
+        }
+        assert latest_research["fundamental.research.gross_margin"] == Decimal("0.45")
+        assert latest_research["fundamental.research.operating_margin"] == Decimal("0.2")
+
+        # Replay on same snapshots reuses all records cleanly without duplication.
+        replay_pipeline, _ = _pipeline(storage, documents=docs)
+        replay = replay_pipeline.run(_request())
+        assert replay.observations_created == 0
+        assert replay.observations_reused == 14
+        assert replay.metric_results_created == 0
+        assert replay.diagnostics_created == 0

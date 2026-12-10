@@ -25,7 +25,10 @@ from investment_analyst.core.models import (
     DataQuality,
     NormalizedObservation,
 )
-from investment_analyst.providers.asset_config import SecAssetConfiguration
+from investment_analyst.providers.asset_config import (
+    SecAccountingStandard,
+    SecAssetConfiguration,
+)
 from investment_analyst.providers.fundamentals.sec_companyfacts_normalizer import (
     sec_transformation_version,
 )
@@ -33,7 +36,10 @@ from investment_analyst.providers.fundamentals.sec_fact_models import (
     DEI_SHARES_FIELD_NAME,
     DEI_SHARES_TRANSFORMATION_VERSION,
     DEI_TAXONOMY,
-    get_sec_fact_definition,
+    REVENUE_ALIAS_TRANSFORMATION_VERSION,
+    REVENUE_FIELD_NAME,
+    is_us_gaap_revenue_alias_tag,
+    resolve_sec_fact_definition,
 )
 from investment_analyst.providers.fundamentals.sec_raw_records import (
     aapl_sec_configuration,
@@ -304,6 +310,15 @@ def _is_eligible(
             raise MalformedFundamentalResearchObservationError(
                 "DEI research observation must be shares outstanding"
             )
+    elif observation.transformation_version == REVENUE_ALIAS_TRANSFORMATION_VERSION:
+        if observation.field_name != REVENUE_FIELD_NAME:
+            raise MalformedFundamentalResearchObservationError(
+                "US GAAP revenue alias research observation must use fundamental.revenue"
+            )
+        if configuration.accounting_standard is not SecAccountingStandard.US_GAAP:
+            raise MalformedFundamentalResearchObservationError(
+                "US GAAP revenue alias research observation cannot apply to non-US-GAAP issuer"
+            )
     elif observation.transformation_version != transformation_version:
         return False
     if observation.quality is not DataQuality.VALID:
@@ -341,6 +356,7 @@ def _validate_observation(
         )
     record_key = _record_key(observation)
     taxonomy = _required_string(record_key, "taxonomy")
+    tag = _required_string(record_key, "tag")
     if taxonomy == DEI_TAXONOMY:
         if observation.field_name != DEI_SHARES_FIELD_NAME:
             raise MalformedFundamentalResearchObservationError(
@@ -352,14 +368,22 @@ def _validate_observation(
             raise MalformedFundamentalResearchObservationError(
                 "SEC research taxonomy does not match its configured issuer"
             )
-        expected_transformation_version = transformation_version
+        if is_us_gaap_revenue_alias_tag(
+            taxonomy=taxonomy,
+            field_name=observation.field_name,
+            tag=tag,
+        ):
+            expected_transformation_version = REVENUE_ALIAS_TRANSFORMATION_VERSION
+        else:
+            expected_transformation_version = transformation_version
     if observation.transformation_version != expected_transformation_version:
         raise MalformedFundamentalResearchObservationError(
             "SEC research transformation version does not match its evidence"
         )
-    definition = get_sec_fact_definition(
+    definition = resolve_sec_fact_definition(
         observation.field_name,
         taxonomy=taxonomy,
+        tag=tag,
     )
     if observation.unit != definition.unit:
         raise MalformedFundamentalResearchObservationError(
@@ -381,7 +405,7 @@ def _validate_observation(
         raise MalformedFundamentalResearchObservationError(
             "SEC research taxonomy does not match its field definition"
         )
-    if _required_string(record_key, "tag") != definition.tag:
+    if tag != definition.tag:
         raise MalformedFundamentalResearchObservationError(
             "SEC research tag does not match its field definition"
         )

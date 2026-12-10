@@ -17,15 +17,18 @@ from investment_analyst.providers.asset_config import SecAssetConfiguration
 from investment_analyst.providers.fundamentals.sec_companyfacts_normalizer import (
     SecCompanyFactsNormalizer,
     SecFactExtractionResult,
-    sec_fact_to_observation,
+    SecValidatedSnapshotPair,
+    sec_fact_to_observation_from_pair,
 )
 from investment_analyst.providers.fundamentals.sec_fact_models import (
     COMPANYFACTS_SCHEMA_VERSION,
     DEI_SHARES_FIELD_NAME,
     DEI_SHARES_TRANSFORMATION_VERSION,
     DEI_TAXONOMY,
+    REVENUE_ALIAS_TRANSFORMATION_VERSION,
     SUBMISSIONS_SCHEMA_VERSION,
-    get_sec_fact_definition,
+    is_us_gaap_revenue_alias_tag,
+    resolve_sec_fact_definition,
 )
 from investment_analyst.providers.fundamentals.sec_provenance import (
     SecAcquisitionProvenanceResolver,
@@ -163,16 +166,25 @@ class SecIssuerObservationPipeline:
             source_id=self._configuration.companyfacts_source_id,
             schema_version=COMPANYFACTS_SCHEMA_VERSION,
         )
-        extraction = self._normalizer.extract(
+        validated_pair = self._normalizer.validate_snapshot_pair(
+            companyfacts_record,
+            submissions_record,
+        )
+        pair_cache: dict[tuple[UUID, UUID], SecValidatedSnapshotPair] = {
+            (companyfacts_record.record_id, submissions_record.record_id): validated_pair
+        }
+        extraction = self._normalizer.extract_from_validated_pair(
             companyfacts_record,
             submissions_record,
             normalized_at=normalized_at,
+            validated_pair=validated_pair,
         )
         candidates = self._build_candidates(
             extraction,
             companyfacts_record,
             submissions_record,
             normalized_at=normalized_at,
+            validated_pair=validated_pair,
         )
 
         raw_record_cache: dict[UUID, RawRecord] = {
@@ -182,7 +194,13 @@ class SecIssuerObservationPipeline:
         reconstruction_cache: dict[
             tuple[UUID, UUID, datetime],
             dict[UUID, NormalizedObservation],
-        ] = {}
+        ] = {
+            (
+                companyfacts_record.record_id,
+                submissions_record.record_id,
+                normalized_at,
+            ): {candidate.observation_id: candidate for candidate in candidates}
+        }
 
         existing_by_id: dict[UUID, NormalizedObservation] = {}
         missing: list[NormalizedObservation] = []
@@ -191,6 +209,7 @@ class SecIssuerObservationPipeline:
                 candidate,
                 raw_record_cache=raw_record_cache,
                 reconstruction_cache=reconstruction_cache,
+                pair_cache=pair_cache,
             )
             try:
                 existing = self._storage.observations.get(candidate.observation_id)
@@ -205,6 +224,7 @@ class SecIssuerObservationPipeline:
                     existing,
                     raw_record_cache=raw_record_cache,
                     reconstruction_cache=reconstruction_cache,
+                    pair_cache=pair_cache,
                 )
                 existing_by_id[candidate.observation_id] = existing
 
@@ -223,6 +243,7 @@ class SecIssuerObservationPipeline:
                 stored,
                 raw_record_cache=raw_record_cache,
                 reconstruction_cache=reconstruction_cache,
+                pair_cache=pair_cache,
             )
             persisted.append(stored)
 
@@ -292,14 +313,20 @@ class SecIssuerObservationPipeline:
         submissions_record: RawRecord,
         *,
         normalized_at: datetime,
+        validated_pair: SecValidatedSnapshotPair | None = None,
     ) -> tuple[NormalizedObservation, ...]:
+        resolved_pair = validated_pair or self._normalizer.validate_snapshot_pair(
+            companyfacts_record,
+            submissions_record,
+        )
         by_id: dict[UUID, NormalizedObservation] = {}
         for fact in extraction.facts:
-            candidate = sec_fact_to_observation(
+            candidate = sec_fact_to_observation_from_pair(
                 fact,
                 companyfacts_record,
                 submissions_record,
                 normalized_at=normalized_at,
+                validated_pair=resolved_pair,
                 configuration=self._configuration,
             )
             _validate_candidate(
@@ -337,6 +364,7 @@ class SecIssuerObservationPipeline:
             tuple[UUID, UUID, datetime],
             dict[UUID, NormalizedObservation],
         ],
+        pair_cache: dict[tuple[UUID, UUID], SecValidatedSnapshotPair] | None = None,
     ) -> None:
         _validate_candidate(
             observation,
@@ -382,19 +410,30 @@ class SecIssuerObservationPipeline:
         reconstructed = reconstruction_cache.get(cache_key)
 
         if reconstructed is None:
-            extraction = self._normalizer.extract(
+            pair_key = (companyfacts_id, submissions_id)
+            validated_pair = pair_cache.get(pair_key) if pair_cache is not None else None
+            if validated_pair is None:
+                validated_pair = self._normalizer.validate_snapshot_pair(
+                    companyfacts_record,
+                    submissions_record,
+                )
+                if pair_cache is not None:
+                    pair_cache[pair_key] = validated_pair
+            extraction = self._normalizer.extract_from_validated_pair(
                 companyfacts_record,
                 submissions_record,
                 normalized_at=observation.normalized_at,
+                validated_pair=validated_pair,
             )
             reconstructed = {
                 item.observation_id: item
                 for item in (
-                    sec_fact_to_observation(
+                    sec_fact_to_observation_from_pair(
                         fact,
                         companyfacts_record,
                         submissions_record,
                         normalized_at=observation.normalized_at,
+                        validated_pair=validated_pair,
                         configuration=self._configuration,
                     )
                     for fact in extraction.facts
@@ -443,8 +482,13 @@ def _validate_candidate(
         raise SecObservationTraceabilityError("SEC observation source is incorrect")
     record_key = _record_key(observation)
     taxonomy = _required_key(record_key, "taxonomy")
+    tag = _required_key(record_key, "tag")
     try:
-        definition = get_sec_fact_definition(observation.field_name, taxonomy=taxonomy)
+        definition = resolve_sec_fact_definition(
+            observation.field_name,
+            taxonomy=taxonomy,
+            tag=tag,
+        )
     except ValueError as error:
         raise SecObservationTraceabilityError("SEC observation field is unsupported") from error
     if observation.unit != definition.unit:
@@ -456,10 +500,6 @@ def _validate_candidate(
     if taxonomy == DEI_TAXONOMY:
         if observation.field_name != DEI_SHARES_FIELD_NAME:
             raise SecObservationTraceabilityError("DEI observation must be shares outstanding")
-        if _required_key(record_key, "tag") != definition.tag:
-            raise SecObservationTraceabilityError(
-                "SEC observation tag does not match its field definition"
-            )
         if observation.frequency is not DataFrequency.ANNUAL:
             raise SecObservationTraceabilityError("DEI shares observation must be annual")
         if not observation.value.is_finite() or observation.value <= 0:
@@ -472,7 +512,18 @@ def _validate_candidate(
             raise SecObservationTraceabilityError(
                 "SEC observation taxonomy does not match its configured issuer"
             )
-        expected_transformation_version = transformation_version
+        if is_us_gaap_revenue_alias_tag(
+            taxonomy=taxonomy,
+            field_name=observation.field_name,
+            tag=tag,
+        ):
+            expected_transformation_version = REVENUE_ALIAS_TRANSFORMATION_VERSION
+        else:
+            expected_transformation_version = transformation_version
+    if tag != definition.tag:
+        raise SecObservationTraceabilityError(
+            "SEC observation tag does not match its field definition"
+        )
     if observation.quality is not DataQuality.VALID:
         raise SecObservationTraceabilityError("SEC observation quality must be VALID")
     if observation.transformation_version != expected_transformation_version:

@@ -31,7 +31,10 @@ from investment_analyst.core.models import (
     NormalizedObservation,
     SourceReference,
 )
-from investment_analyst.providers.asset_config import SecAssetConfiguration
+from investment_analyst.providers.asset_config import (
+    SecAccountingStandard,
+    SecAssetConfiguration,
+)
 from investment_analyst.providers.fundamentals.sec_companyfacts_normalizer import (
     GENERIC_TRANSFORMATION_VERSION,
 )
@@ -40,6 +43,7 @@ from investment_analyst.providers.fundamentals.sec_fact_models import (
     COMPANYFACTS_SOURCE_ID,
     DEI_SHARES_TRANSFORMATION_VERSION,
     DEI_TAXONOMY,
+    REVENUE_ALIAS_TRANSFORMATION_VERSION,
     TRANSFORMATION_VERSION,
     SecFactPeriodType,
     get_sec_fact_definition,
@@ -99,6 +103,8 @@ class _ObservationRepository:
         frequency: DataFrequency | None = None,
         quality: DataQuality | None = None,
         available_to: datetime | None = None,
+        period_end_from: date | None = None,
+        period_end_to: date | None = None,
     ) -> list[NormalizedObservation]:
         self.calls += 1
         rows = [
@@ -112,6 +118,14 @@ class _ObservationRepository:
             and (frequency is None or item.frequency is frequency)
             and (quality is None or item.quality is quality)
             and (available_to is None or item.available_at <= available_to)
+            and (
+                period_end_from is None
+                or (item.period_end is not None and item.period_end.date() >= period_end_from)
+            )
+            and (
+                period_end_to is None
+                or (item.period_end is not None and item.period_end.date() <= period_end_to)
+            )
         ]
         self.hydrated += len(rows)
         return rows
@@ -769,3 +783,105 @@ def test_dei_shares_read_scope_is_bounded_and_point_in_time() -> None:
 
     assert result.model_dump_json() == baseline.model_dump_json()
     assert storage.observations.hydrated == 2
+
+
+def test_us_gaap_revenue_alias_is_admitted_in_research_service_and_evidence() -> None:
+    observations = [
+        _observation(
+            "fundamental.revenue",
+            "1000",
+            tag="Revenues",
+            transformation_version=REVENUE_ALIAS_TRANSFORMATION_VERSION,
+        ),
+        _observation("fundamental.net_income", "200"),
+        _observation("fundamental.assets", "2000"),
+        _observation("fundamental.stockholders_equity", "800"),
+        _observation("fundamental.gross_profit", "400"),
+        _observation("fundamental.operating_income", "250"),
+    ]
+    storage = _Storage(observations)
+    service = AaplFundamentalResearchService(storage)  # type: ignore[arg-type]
+
+    result = service.query(_request())
+    evidence = service.select_annual_evidence(
+        known_at=_KNOWN_AT,
+        start_period_end=_PERIOD_END,
+        end_period_end=_PERIOD_END,
+        field_names=frozenset({"fundamental.revenue"}),
+    )
+
+    margins = {
+        metric.metric_key: metric.value
+        for metric in result.periods[0].metrics
+        if metric.metric_key
+        in {
+            "fundamental.research.gross_margin",
+            "fundamental.research.operating_margin",
+        }
+    }
+    assert margins["fundamental.research.gross_margin"] == Decimal("0.4")
+    assert margins["fundamental.research.operating_margin"] == Decimal("0.25")
+    assert ("fundamental.revenue", _PERIOD_END) in evidence.selected
+    selected_rev = evidence.selected[("fundamental.revenue", _PERIOD_END)]
+    assert json.loads(selected_rev.source.record_key or "{}")["tag"] == "Revenues"
+
+    bad_observations = [
+        _observation(
+            "fundamental.net_income",
+            "200",
+            tag="Revenues",
+            transformation_version=REVENUE_ALIAS_TRANSFORMATION_VERSION,
+        ),
+        _observation(
+            "fundamental.revenue",
+            "1000",
+            transformation_version=REVENUE_ALIAS_TRANSFORMATION_VERSION,
+        ),
+        _observation(
+            "fundamental.revenue",
+            "1000",
+            tag="Revenues",
+            transformation_version=TRANSFORMATION_VERSION,
+        ),
+        _observation(
+            "fundamental.revenue",
+            "1000",
+            tag="OtherRevenueTag",
+            transformation_version=REVENUE_ALIAS_TRANSFORMATION_VERSION,
+        ),
+    ]
+    for bad in bad_observations:
+        with pytest.raises(MalformedFundamentalResearchObservationError):
+            AaplFundamentalResearchService(_Storage([bad])).query(_request())  # type: ignore[arg-type]
+
+    ifrs_config = SecAssetConfiguration(
+        asset_id="equity:us:tsm",
+        cik="0001046179",
+        ticker="TSM",
+        submissions_source_id="sec-edgar:tsm:submissions",
+        companyfacts_source_id="sec-edgar:tsm:companyfacts",
+        name="Taiwan Semiconductor",
+        asset_class=AssetClass.EQUITY,
+        quote_currency="USD",
+        exchange="NYSE",
+        accounting_standard=SecAccountingStandard.IFRS,
+    )
+    bad_ifrs = _observation(
+        "fundamental.revenue",
+        "1000",
+        asset_id=ifrs_config.asset_id,
+        source_id=ifrs_config.companyfacts_source_id,
+        taxonomy="ifrs-full",
+        tag="Revenues",
+        transformation_version=REVENUE_ALIAS_TRANSFORMATION_VERSION,
+    )
+    with pytest.raises(MalformedFundamentalResearchObservationError, match="non-US-GAAP"):
+        SecIssuerFundamentalResearchService(
+            _Storage([bad_ifrs]),  # type: ignore[arg-type]
+            configuration=ifrs_config,
+        ).query(
+            AaplFundamentalResearchRequest(
+                known_at=_KNOWN_AT,
+                frequency=DataFrequency.ANNUAL,
+            )
+        )
